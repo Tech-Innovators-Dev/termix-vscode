@@ -1,5 +1,5 @@
 // Writes NOTICE: the licence text of every third-party package that ends up in
-// dist/. Run it after changing dependencies, then commit the result.
+// dist/. Run it after a build when dependencies changed, then commit the result.
 //
 //   node scripts/generate-notice.mjs          write NOTICE
 //   node scripts/generate-notice.mjs --check  fail if NOTICE is out of date
@@ -9,16 +9,24 @@ import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
-// Taken from the source maps of dist/backend.js and dist/frontend.js.
-const BUNDLED = [
-  "http-proxy",
-  "eventemitter3",
-  "follow-redirects",
-  "requires-port",
-  "debug",
-  "ms",
-  "lucide-react",
-];
+/** Packages whose code the build put into the bundles, read from their source maps. */
+function bundledPackages() {
+  const names = new Set();
+  for (const bundle of ["backend", "frontend"]) {
+    const file = path.join(root, "dist", `${bundle}.js.map`);
+    if (!existsSync(file)) throw new Error("Run npm run build first.");
+    for (const source of JSON.parse(readFileSync(file, "utf8")).sources) {
+      const inside = source.split("node_modules/").slice(1).at(-1);
+      if (!inside) continue;
+      const [scope, name] = inside.split("/");
+      names.add(scope.startsWith("@") ? `${scope}/${name}` : scope);
+    }
+  }
+  // A package's own source map can name parts of its monorepo that are not installed here.
+  return [...names]
+    .filter((name) => existsSync(path.join(root, "node_modules", name)))
+    .sort();
+}
 
 function licenseText(dir) {
   for (const name of [
@@ -34,7 +42,8 @@ function licenseText(dir) {
   throw new Error(`no licence file in ${dir}`);
 }
 
-const sections = BUNDLED.map((name) => {
+const bundled = bundledPackages();
+const sections = bundled.map((name) => {
   const dir = path.join(root, "node_modules", name);
   const pkg = JSON.parse(readFileSync(path.join(dir, "package.json"), "utf8"));
   return [
@@ -65,5 +74,5 @@ if (process.argv.includes("--check")) {
   }
 } else {
   writeFileSync(target, notice);
-  console.log(`wrote NOTICE (${BUNDLED.length} packages)`);
+  console.log(`wrote NOTICE (${bundled.length} packages)`);
 }

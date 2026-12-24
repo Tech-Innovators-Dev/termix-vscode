@@ -1,7 +1,7 @@
 import type {
   PaletteItem,
   PluginHostRecord,
-  ShellApi,
+  TabsApi,
 } from "@termix-ssh/plugin-sdk/frontend";
 import { Code2 } from "lucide-react";
 import { parseWorkspaces } from "../shared/workspaces.js";
@@ -16,14 +16,14 @@ export function namedWorkspaces(host: PluginHostRecord) {
 
 /** Opens a VS Code tab on `host`, always as a new tab. */
 export function openVSCode(
-  shell: ShellApi,
+  tabs: Pick<TabsApi, "openTab">,
   host: PluginHostRecord,
   data?: Record<string, unknown>,
   workspaceName?: string,
 ) {
   // Tabs for one host differ only by workspace, so the name goes in the label.
   const label = workspaceName ? `${host.name} · ${workspaceName}` : undefined;
-  shell.openTab(host, TAB, {
+  tabs.openTab(host, TAB, {
     forceNewTab: true,
     data,
     ...(label ? { label } : {}),
@@ -32,6 +32,7 @@ export function openVSCode(
 
 /** One palette row per named workspace on every host. */
 export function paletteItems(
+  tabs: Pick<TabsApi, "openTab">,
   hosts: PluginHostRecord[],
   title: (workspace: string, host: string) => string,
 ): PaletteItem[] {
@@ -42,9 +43,9 @@ export function paletteItems(
       description: workspace.path,
       icon: Code2,
       keywords: [host.name, workspace.name, workspace.path],
-      run: ({ shell }: { shell: ShellApi }) =>
+      run: () =>
         openVSCode(
-          shell,
+          tabs,
           host,
           { workspacePath: workspace.path },
           workspace.name,

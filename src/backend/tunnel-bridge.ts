@@ -2,8 +2,8 @@ import http from "node:http";
 import type { Duplex } from "node:stream";
 import type { Client } from "ssh2";
 
-// http and http-proxy call these on the socket they are handed. An ssh2 channel
-// is a plain Duplex without them.
+// http calls these on the socket it is handed. The stream core hands out for an
+// SSH channel is a plain Duplex without them.
 const SOCKET_METHODS = [
   "setTimeout",
   "setNoDelay",

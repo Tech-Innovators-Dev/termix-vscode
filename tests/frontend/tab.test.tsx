@@ -1,15 +1,30 @@
-import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { renderWithApp } from "@termix-ssh/plugin-sdk/testing";
-import { afterEach, describe, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import * as plugin from "../../src/frontend/index.js";
 import { paletteItems } from "../../src/frontend/workspace-items.js";
+import { FakeSocket } from "./fake-socket.js";
 import locales from "../../locales/en.json" with { type: "json" };
 import manifest from "../../manifest.json" with { type: "json" };
 
 // Rendering the real plugin host is slow on a busy machine.
 vi.setConfig({ testTimeout: 30_000 });
 
-afterEach(cleanup);
+beforeEach(() => {
+  vi.stubGlobal("WebSocket", FakeSocket);
+  FakeSocket.all = [];
+  localStorage.clear();
+});
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
 
 const host = { id: "7", name: "build-box", ip: "10.0.0.7", port: 22 };
 const hostWithWorkspaces = {
@@ -23,7 +38,8 @@ const hostWithWorkspaces = {
 const RUNNING = {
   data: {
     sessionId: "0123456789abcdef",
-    iframeUrl: "http://t/plugin-api/termix-vscode/session/0123456789abcdef/",
+    iframeUrl:
+      "http://t/plugin-api/termix-vscode/session/0123456789abcdef/open",
   },
 };
 
@@ -119,11 +135,10 @@ describe("registration", () => {
       locales.action.other,
     ]);
 
-    const shell = { openTab: vi.fn() };
-    items[0].run(hostWithWorkspaces as never, shell as never);
-    items[2].run(hostWithWorkspaces as never, shell as never);
-    items[3].run(hostWithWorkspaces as never, shell as never);
-    expect(shell.openTab.mock.calls).toEqual([
+    const openTab = vi.spyOn(app.app.tabs, "openTab").mockReturnValue();
+    for (const index of [0, 2, 3])
+      items[index].run(hostWithWorkspaces as never, undefined as never);
+    expect(openTab.mock.calls).toEqual([
       // "Last used": a plain tab, which reopens the last workspace or asks.
       [
         hostWithWorkspaces,
@@ -156,7 +171,9 @@ describe("registration", () => {
   });
 
   test("the palette rows are one per named workspace on every host, and open the tab with it", () => {
+    const tabs = { openTab: vi.fn() };
     const items = paletteItems(
+      tabs,
       [hostWithWorkspaces, { ...host, id: "8", name: "plain" }] as never,
       (workspace, hostName) => `${workspace} on ${hostName}`,
     );
@@ -169,9 +186,8 @@ describe("registration", () => {
       "~/infra/main.code-workspace",
     ]);
 
-    const shell = { openTab: vi.fn() };
-    items[1].run({ shell } as never);
-    expect(shell.openTab).toHaveBeenCalledWith(
+    items[1].run({} as never);
+    expect(tabs.openTab).toHaveBeenCalledWith(
       hostWithWorkspaces,
       "vscode-session",
       {
@@ -342,7 +358,7 @@ describe("the rest of the tab", () => {
       locales.tab.title,
     )) as HTMLIFrameElement;
     expect(frame.getAttribute("src")).toBe(RUNNING.data.iframeUrl);
-    expect(frame.style.display).toBe("block");
+    expect(frame.parentElement!.style.display).toBe("flex");
   });
 
   test("keeps the iframe mounted but hidden when the tab is in the background", async () => {
@@ -360,7 +376,39 @@ describe("the rest of the tab", () => {
     const frame = (await screen.findByTitle(
       locales.tab.title,
     )) as HTMLIFrameElement;
-    expect(frame.style.display).toBe("none");
+    expect(frame.parentElement!.style.display).toBe("none");
+  });
+
+  test("says once what the sandboxed page cannot show", async () => {
+    const { app } = await render();
+    open(app, { workspacePath: "~" });
+    expect(await screen.findByText(locales.tab.limits)).toBeTruthy();
+    fireEvent.click(
+      screen.getByRole("button", { name: locales.tab.limitsDismiss }),
+    );
+    expect(screen.queryByText(locales.tab.limits)).toBeNull();
+
+    cleanup();
+    open((await render()).app, { workspacePath: "~" });
+    await screen.findByTitle(locales.tab.title);
+    expect(screen.queryByText(locales.tab.limits)).toBeNull();
+  });
+
+  test("a session that ended is replaced by an explanation and a way to open it again", async () => {
+    const { app, api } = await render();
+    open(app, { workspacePath: "~/proj" });
+    await screen.findByTitle(locales.tab.title);
+    await waitFor(() => expect(FakeSocket.all).toHaveLength(1));
+    act(() => FakeSocket.last.onclose!({ code: 4404 }));
+    expect(await screen.findByText(locales.tab.ended)).toBeTruthy();
+    expect(screen.queryByTitle(locales.tab.title)).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: locales.tab.relaunch }));
+    await screen.findByTitle(locales.tab.title);
+    expect(starts(api)).toEqual([
+      { hostId: 7, workspacePath: "~/proj" },
+      { hostId: 7, workspacePath: "~/proj" },
+    ]);
   });
 
   test("explains a missing code-server and offers a retry that starts again", async () => {

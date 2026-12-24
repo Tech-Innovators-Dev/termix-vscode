@@ -2,11 +2,18 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import net from "node:net";
 import type { AddressInfo } from "node:net";
-import { afterAll as after, beforeAll as before, test } from "vitest";
-import httpProxy from "http-proxy";
+import { PassThrough } from "node:stream";
+import { afterAll as after, beforeAll as before, test, vi } from "vitest";
 import ssh2 from "ssh2";
 import { WebSocketServer } from "ws";
 import { VSCodeSessionManager } from "../../src/backend/session-manager.js";
+import { logIn } from "../../src/backend/code-server-login.js";
+import {
+  forwardHttp,
+  forwardUpgrade,
+  SANDBOX_CSP,
+} from "../../src/backend/proxy.js";
+import { RemoteVSCodeAgent } from "../../src/backend/remote-agent.js";
 import { createTunnelAgent } from "../../src/backend/tunnel-bridge.js";
 
 const { Client, Server, utils } = ssh2;
@@ -17,13 +24,6 @@ let wss: WebSocketServer;
 let sshClient: InstanceType<typeof Client>;
 let proxyServer: http.Server;
 let channelsOpened = 0;
-const proxy = httpProxy.createProxyServer({
-  ws: true,
-  xfwd: true,
-  changeOrigin: false,
-});
-proxy.on("error", () => undefined);
-
 const listen = (server: net.Server) =>
   new Promise<number>((resolve) =>
     server.listen(0, "127.0.0.1", () =>
@@ -78,10 +78,12 @@ before(async () => {
   });
 
   const agent = createTunnelAgent(sshClient, targetPort);
-  const opts = { target: `http://127.0.0.1:${targetPort}`, agent };
-  proxyServer = http.createServer((req, res) => proxy.web(req, res, opts));
+  const opts = { remotePort: targetPort, tunnelAgent: agent, cookie: "" };
+  proxyServer = http.createServer((req, res) =>
+    forwardHttp(req, res, opts, () => undefined),
+  );
   proxyServer.on("upgrade", (req, socket, head) =>
-    proxy.ws(req, socket, head, opts),
+    forwardUpgrade(req, socket, head, opts, req.url!, () => undefined),
   );
   proxyPort = await listen(proxyServer);
 });
@@ -92,13 +94,13 @@ after(() => {
   wss.close();
 });
 
-test("HTTP reaches the remote port through an SSH channel and keeps the Host header", async () => {
+test("HTTP reaches the remote port through an SSH channel, addressed to the remote loopback", async () => {
   const before = channelsOpened;
   const res = await fetch(`http://127.0.0.1:${proxyPort}/some/path?x=1`);
   assert.equal(res.status, 200);
   assert.equal(
     await res.text(),
-    `host=127.0.0.1:${proxyPort};url=/some/path?x=1;cookie=`,
+    `host=127.0.0.1:${targetPort};url=/some/path?x=1;cookie=`,
   );
   assert.ok(
     channelsOpened > before,
@@ -123,15 +125,80 @@ test("a closed target yields a proxy error, not a crash", async () => {
   await new Promise((r) => dead.close(r));
   const agent = createTunnelAgent(sshClient, port);
   const srv = http.createServer((req, res) =>
-    proxy.web(req, res, { target: `http://127.0.0.1:${port}`, agent }, () => {
-      res.statusCode = 502;
-      res.end("bad gateway");
-    }),
+    forwardHttp(
+      req,
+      res,
+      { remotePort: port, tunnelAgent: agent, cookie: "" },
+      () => undefined,
+    ),
   );
   const srvPort = await listen(srv);
   const res = await fetch(`http://127.0.0.1:${srvPort}/`);
   srv.close();
   assert.equal(res.status, 502);
+  assert.equal(res.headers.get("content-security-policy"), SANDBOX_CSP);
+});
+
+test("a page that is too large or never ends is given up, not kept in memory", async () => {
+  const huge = http.createServer((_req, res) => {
+    res.writeHead(200, { "Content-Type": "text/html" });
+    // Writing on after the connection is gone would block the event loop.
+    const more = (error?: Error | null) => {
+      if (!error) res.write("x".repeat(64 * 1024), more);
+    };
+    more();
+    res.on("error", () => undefined);
+  });
+  const port = await listen(huge);
+  const srv = http.createServer((req, res) => {
+    forwardHttp(
+      req,
+      res,
+      {
+        remotePort: port,
+        tunnelAgent: createTunnelAgent(sshClient, port),
+        cookie: "",
+      },
+      () => undefined,
+    );
+  });
+  const srvPort = await listen(srv);
+  const res = await fetch(`http://127.0.0.1:${srvPort}/`, {
+    headers: { Accept: "text/html" },
+  });
+  assert.equal(res.status, 502);
+  assert.equal(await res.text(), "The page is too large.");
+  for (const server of [srv, huge]) {
+    server.closeAllConnections();
+    server.close();
+  }
+});
+
+test("a login that brings no cookie fails instead of opening a login page", async () => {
+  const target = { remotePort: targetPort, cookie: "" };
+  await assert.rejects(
+    logIn(
+      { ...target, tunnelAgent: createTunnelAgent(sshClient, targetPort) },
+      "wrong",
+    ),
+    /did not accept the plugin's login/,
+  );
+});
+
+test("a host that prints without end is cut off", async () => {
+  const channel = Object.assign(new PassThrough(), {
+    stderr: new PassThrough(),
+    close: vi.fn(),
+  });
+  const agent = new RemoteVSCodeAgent({
+    exec: (_command: string, callback: (e: undefined, c: unknown) => void) =>
+      callback(undefined, channel),
+  } as never);
+  const beat = agent.heartbeat("0123456789abcdef");
+  for (let i = 0; i < 3; i++) channel.emit("data", Buffer.alloc(32 * 1024));
+  await assert.rejects(beat, /printed too much/);
+  assert.equal(channel.close.mock.calls.length, 1);
+  assert.equal(channel.destroyed, true);
 });
 
 test("session manager enforces ownership and releases the SSH connection on stop", async () => {
@@ -143,6 +210,7 @@ test("session manager enforces ownership and releases the SSH connection on stop
       sessionId: "0123456789abcdef",
       port: targetPort,
       pid: 1,
+      cookie: "",
     }),
   };
   // Swap in a launch that skips the remote shell; everything else is real.
@@ -160,6 +228,9 @@ test("session manager enforces ownership and releases the SSH connection on stop
     });
     assert.equal(manager.getSessionFor(session.sessionId, "alice"), session);
     assert.equal(manager.getSessionFor(session.sessionId, "bob"), undefined);
+    assert.equal(manager.getSessionByTicket(session.ticket), session);
+    assert.equal(manager.getSessionByTicket(session.sessionId), undefined);
+    assert.equal(manager.getSessionByTicket(null), undefined);
     assert.equal(
       manager.getSessionFor(session.sessionId, undefined),
       undefined,
@@ -168,6 +239,7 @@ test("session manager enforces ownership and releases the SSH connection on stop
     await manager.stopSession(session.sessionId);
     assert.equal(disconnected, 1);
     assert.equal(manager.getSessionFor(session.sessionId, "alice"), undefined);
+    assert.equal(manager.getSessionByTicket(session.ticket), undefined);
     await manager.stopSession(session.sessionId); // idempotent
     assert.equal(disconnected, 1);
   } finally {

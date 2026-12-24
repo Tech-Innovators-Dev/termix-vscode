@@ -11,9 +11,9 @@ version and the steps to reproduce.
 This plugin deliberately gives a signed-in Termix user an editor and terminal on a host. These are expected
 behaviours, not vulnerabilities:
 
-- code-server runs with `--auth none` on the host's loopback, reachable only through the plugin.
-- The editor page is served from the Termix origin (see the README's Security section).
+- root on the host, and programs running as its SSH user, can reach the code-server the plugin starts there.
 
 Problems that are in scope include: reaching another user's session, a path or setting that runs commands on the host,
 Termix credentials reaching the host, sessions or processes that outlive their owner, and anything that lets
-unauthenticated traffic reach code-server.
+unauthenticated traffic reach code-server, and anything that lets the editor page reach Termix or outlive the login that
+opened it.

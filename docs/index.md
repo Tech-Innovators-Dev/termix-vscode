@@ -10,14 +10,18 @@ the `termix-vscode.use` permission and connect access to the host.
 
 ## How it works
 
-- Termix connects with its normal SSH pipeline and starts `code-server` bound to `127.0.0.1` on the host.
-- HTTP goes through the plugin's routes at `/plugin-api/termix-vscode/session/<id>/`, then through an SSH
-  channel to that loopback port. Nothing listens on the Termix server.
-- code-server opens its WebSockets relative to its page, which would land on `/plugin-api`. Core only upgrades
-  `/plugin-ws/<id>/<exact path>`, so the plugin adds a small script to code-server's page that sends those
-  sockets to `/plugin-ws/termix-vscode/vscode?s=<session>&p=<path>`.
-- Only the user who started a session can reach it, over HTTP and sockets.
-- Termix cookies, `Authorization` and `termix.jwt.*` subprotocols are not forwarded to the host.
+- Termix connects with its normal SSH pipeline and starts `code-server` bound to `127.0.0.1` on the host, with a random
+  password for the session. The plugin signs in to it over the tunnel; the browser never sees the password or its cookie.
+- The tab frames `/plugin-api/termix-vscode/session/<id>/open`. Termix checks the login, the plugin checks that the
+  session is yours, and the answer redirects to `/plugin-api/termix-vscode/s/<ticket>/`, where code-server's page and
+  files are served through an SSH channel to that loopback port. Nothing listens on the Termix server.
+- That page runs in a sandbox with an origin of its own and without a login, so the ticket is what lets it in. A
+  small script added to the page gives VS Code the storage it expects and sends its WebSockets to
+  `/plugin-ws/termix-vscode/vscode?ticket=<ticket>&path=<path>`.
+- The tab holds a signed-in control socket at `/plugin-ws/termix-vscode/lease?session=<id>`. The ticket works only
+  while it is held. Every 15 seconds the plugin checks that you still have the permission and access to the host.
+- Only a short list of request and response headers passes. The host gets no cookie, no login and nothing a proxy in
+  front of Termix adds, and cannot send headers that act on all of Termix's address, such as cookies.
 
 ## Choosing what to open
 
@@ -36,7 +40,12 @@ the `termix-vscode.use` permission and connect access to the host.
 
 ## Lifetime
 
-- Closing the tab stops the session and the remote process.
+- Closing the tab stops the session and the remote process. When the browser or the page goes away it follows within
+  a few seconds.
+- Logging out ends the session at once. When the browser is gone too and cannot answer, its access ends within about
+  13 seconds and the remote process after the idle limit.
+- When the network drops, the page loses its access after 10 seconds and gets it back when the tab reconnects. The
+  session waits 15 minutes for that, with its terminals.
 - A session with no open socket and no request for 15 minutes is stopped.
 - If the SSH connection drops the session ends in Termix. Termix touches a heartbeat file on the host every
   minute; a small watchdog started with `code-server` stops it and removes `~/.termix/vscode/<id>` once the
@@ -45,8 +54,11 @@ the `termix-vscode.use` permission and connect access to the host.
 
 ## Limitations
 
-- The code-server page is served from the Termix origin (a sandboxed iframe would break code-server). A
-  hostile workspace, extension or webview could run script with the same origin as Termix. Open workspaces
-  you trust, on hosts you trust.
-- The plugin has been exercised against a stand-in for code-server and in headless Chrome, not yet against
-  a real code-server build.
+VS Code runs in a sandbox so that nothing on a host can reach your Termix login. Inside it:
+
+- Markdown previews, extension pages and other webviews stay blank.
+- VS Code cannot open new windows.
+- Links to other sites, downloads and Paste from a menu ask first, in a bar above VS Code. The page cannot do these
+  itself, and since a host could be compromised it does not get to decide. Pasting with the keyboard does not ask.
+- Extensions that run only in the browser do not start. Those that run on the host do.
+- Reloading the VS Code page forgets which editors were open.

@@ -1,6 +1,6 @@
 import type {
   PluginHostRecord,
-  ShellApi,
+  TabProps,
   TermixApp,
 } from "@termix-ssh/plugin-sdk/frontend";
 import { Code2 } from "lucide-react";
@@ -13,7 +13,8 @@ import {
 } from "./workspace-items.js";
 
 export function activate(app: TermixApp) {
-  app.registerTab(TAB, VSCodeTab, {
+  const Tab = (props: TabProps) => <VSCodeTab {...props} wsUrl={app.wsUrl} />;
+  app.registerTab(TAB, Tab, {
     icon: Code2,
     titleKey: "tab.title",
     requiresHost: true,
@@ -38,15 +39,14 @@ export function activate(app: TermixApp) {
         {
           id: "last",
           label: app.t("action.last"),
-          run: (target: PluginHostRecord, shell: ShellApi) =>
-            openVSCode(shell, target),
+          run: (target: PluginHostRecord) => openVSCode(app.tabs, target),
         },
         ...named.map((workspace) => ({
           id: `workspace:${workspace.name}`,
           label: workspace.name,
-          run: (target: PluginHostRecord, shell: ShellApi) =>
+          run: (target: PluginHostRecord) =>
             openVSCode(
-              shell,
+              app.tabs,
               target,
               { workspacePath: workspace.path },
               workspace.name,
@@ -55,8 +55,8 @@ export function activate(app: TermixApp) {
         {
           id: "other",
           label: app.t("action.other"),
-          run: (target: PluginHostRecord, shell: ShellApi) =>
-            openVSCode(shell, target, { prompt: true }),
+          run: (target: PluginHostRecord) =>
+            openVSCode(app.tabs, target, { prompt: true }),
         },
       ];
     },
@@ -67,7 +67,7 @@ export function activate(app: TermixApp) {
     titleKey: "palette.openAtPath",
     icon: Code2,
     scope: "host",
-    run: (shell, host) => host && openVSCode(shell, host, { prompt: true }),
+    run: (_shell, host) => host && openVSCode(app.tabs, host, { prompt: true }),
   });
 
   app.registerPaletteGroup({
@@ -76,7 +76,7 @@ export function activate(app: TermixApp) {
     load: async () => {
       // A failed lookup must not break the palette, only leave this group empty.
       const hosts = await app.listHosts().catch(() => []);
-      return paletteItems(hosts, (workspace, host) =>
+      return paletteItems(app.tabs, hosts, (workspace, host) =>
         app.t("palette.workspaceOn", { workspace, host }),
       );
     },

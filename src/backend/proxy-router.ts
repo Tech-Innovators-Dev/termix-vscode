@@ -1,24 +1,25 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Duplex } from "node:stream";
 import type { Router } from "express";
-import httpProxy from "http-proxy";
 import type { Client } from "ssh2";
-import type { PluginContext } from "@termix-ssh/plugin-sdk/backend";
+import {
+  sessionOnly,
+  type PluginContext,
+} from "@termix-ssh/plugin-sdk/backend";
 import { isSessionId } from "./remote-scripts.js";
 import { WorkspaceHistory } from "./history.js";
 import { parseWorkspaces, pathProblem } from "../shared/workspaces.js";
 import { ERR_TOO_MANY_SESSIONS } from "./session-manager.js";
-import type { ActiveSession, VSCodeSessionManager } from "./session-manager.js";
-import {
-  WS_ROUTE,
-  WS_SHIM_PATH,
-  WS_SHIM_SOURCE,
-  injectShim,
-} from "./ws-shim.js";
+import type { VSCodeSessionManager } from "./session-manager.js";
+import { forwardHttp, forwardUpgrade, SANDBOX_CSP, sendText } from "./proxy.js";
+import { PAGE_SHIM_PATH, PAGE_SHIM_SOURCE, WS_ROUTE } from "./page-shim.js";
 
+/** Served without Termix's login: the ticket in the path is checked instead. */
+export const PUBLIC_ROUTES = ["/s/:ticket/*"];
+
+const SOCKET_REFUSED =
+  "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
 const MAX_START_BODY_BYTES = 16 * 1024;
-const MAX_HTML_BYTES = 8 * 1024 * 1024;
-const JWT_SUBPROTOCOL_PREFIX = "termix.jwt.";
 
 /** The router skips body parsing so proxied request bodies stay streamable. */
 function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
@@ -52,147 +53,19 @@ function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
   });
 }
 
-/** Termix's own credentials stop here; the remote daemon never sees them. */
-function stripCredentials(req: IncomingMessage): void {
-  delete req.headers.cookie;
-  delete req.headers.authorization;
-
-  const protocols = req.headers["sec-websocket-protocol"];
-  if (typeof protocols === "string") {
-    const kept = protocols
-      .split(",")
-      .map((protocol) => protocol.trim())
-      .filter(
-        (protocol) => protocol && !protocol.startsWith(JWT_SUBPROTOCOL_PREFIX),
-      );
-    if (kept.length > 0)
-      req.headers["sec-websocket-protocol"] = kept.join(", ");
-    else delete req.headers["sec-websocket-protocol"];
-  }
-}
-
-/** The page itself, as opposed to one of its scripts, images or fetches. */
-function isDocumentRequest(req: IncomingMessage, path: string): boolean {
-  if (req.method !== "GET" || path !== "/") return false;
-  const dest = req.headers["sec-fetch-dest"];
-  if (dest) return dest === "document" || dest === "iframe";
-  return String(req.headers.accept ?? "").includes("text/html");
-}
-
-function scopeCookie(cookie: string, base: string): string {
-  return /;\s*path=/i.test(cookie)
-    ? cookie.replace(/;\s*path=[^;]*/i, `; Path=${base}/`)
-    : `${cookie}; Path=${base}/`;
-}
-
-/**
- * Relays a response http-proxy handed over, with the rewrites its own
- * response pipeline would have done, and the shim added to the page.
- */
-function relayDocument(
-  proxyRes: IncomingMessage,
-  res: ServerResponse,
-  base: string,
-  remotePort: number,
-): void {
-  const headers: Record<string, string | string[] | undefined> = {
-    ...proxyRes.headers,
-  };
-
-  const location = headers.location;
-  if (typeof location === "string") {
-    if (location.startsWith("/") && !location.startsWith("//"))
-      headers.location = `${base}${location}`;
-    else
-      headers.location = location.replace(
-        new RegExp(`^https?://127\\.0\\.0\\.1:${remotePort}`),
-        base,
-      );
-  }
-  const cookies = proxyRes.headers["set-cookie"];
-  if (cookies)
-    headers["set-cookie"] = cookies.map((cookie) => scopeCookie(cookie, base));
-
-  const isHtml = /^text\/html/i.test(String(headers["content-type"] ?? ""));
-  const encoded =
-    headers["content-encoding"] && headers["content-encoding"] !== "identity";
-  if (!isHtml || encoded || proxyRes.statusCode !== 200) {
-    res.writeHead(proxyRes.statusCode ?? 502, headers);
-    proxyRes.pipe(res);
-    return;
-  }
-
-  const chunks: Buffer[] = [];
-  let size = 0;
-  proxyRes.on("data", (chunk: Buffer) => {
-    size += chunk.length;
-    if (size > MAX_HTML_BYTES) {
-      proxyRes.destroy();
-      if (!res.headersSent) res.writeHead(502);
-      res.end();
-      return;
-    }
-    chunks.push(chunk);
-  });
-  proxyRes.on("end", () => {
-    if (res.writableEnded) return;
-    const body = Buffer.from(
-      injectShim(Buffer.concat(chunks).toString("utf8")),
-      "utf8",
-    );
-    headers["content-length"] = String(body.length);
-    delete headers["transfer-encoding"];
-    res.writeHead(200, headers);
-    res.end(body);
-  });
-  proxyRes.on("error", () => res.destroy());
-}
-
 export function createProxyRouter(
   ctx: PluginContext,
   router: Router,
   sessionManager: VSCodeSessionManager,
   history: WorkspaceHistory = new WorkspaceHistory(ctx),
 ) {
-  // changeOrigin stays off: code-server compares the Origin of a WebSocket
-  // with the Host it was sent, and the browser's Origin is Termix's.
-  const proxy = httpProxy.createProxyServer({
-    ws: true,
-    xfwd: true,
-    changeOrigin: false,
-  });
-
-  proxy.on("error", (err, _req, res) => {
-    ctx.log.warn(`vscode proxy error: ${err.message}`);
-    if (res && "writeHead" in res && typeof res.writeHead === "function") {
-      if (!res.headersSent)
-        res.writeHead(502, { "Content-Type": "text/plain" });
-      res.end("Tunnel offline or connection reset.");
-    } else if (res && "destroy" in res && typeof res.destroy === "function") {
-      res.destroy();
-    }
-  });
-
-  proxy.on("proxyRes", (proxyRes, req, res) => {
-    const meta = (
-      req as IncomingMessage & { termix?: { base: string; remotePort: number } }
-    ).termix;
-    // Only requests sent with selfHandleResponse carry the meta.
-    if (meta)
-      relayDocument(
-        proxyRes,
-        res as ServerResponse,
-        meta.base,
-        meta.remotePort,
-      );
-  });
-
-  router.use(ctx.rbac.require("use") as never);
-
-  const target = (session: ActiveSession) => ({
-    target: `http://127.0.0.1:${session.remotePort}`,
-    agent: session.tunnelAgent,
-  });
+  // Per route, since the ticket route has no signed-in user to check.
+  const mayUse = ctx.rbac.require("use") as never;
+  // The page is an editor and terminal for a person at a browser, not for an API key.
+  const inPerson = sessionOnly() as never;
+  const mayConnect = async (hostId: number) =>
+    (await ctx.hosts.checkAccess(hostId, "connect")).hasAccess;
+  const log = (message: string) => ctx.log.warn(message);
 
   /**
    * @openapi
@@ -217,12 +90,16 @@ export function createProxyRouter(
    *         description: Session started
    *       400:
    *         description: Missing or invalid hostId or workspacePath
+   *       403:
+   *         description: Without the use permission, or with an API key instead of a login
+   *       404:
+   *         description: The host is not one the user can connect to
    *       422:
    *         description: code-server is not installed on the host, or the workspace path does not exist
    *       429:
    *         description: Too many open sessions
    */
-  router.post("/session/start", async (req, res) => {
+  router.post("/session/start", mayUse, inPerson, async (req, res) => {
     const ownerId = ctx.currentActor();
     if (!ownerId) return res.status(401).json({ error: "Not signed in" });
 
@@ -251,6 +128,8 @@ export function createProxyRouter(
         ctx.settings.getHost<string>(hostId, "defaultWorkspace"),
       ]);
 
+      if (!(await mayConnect(hostId)))
+        return res.status(404).json({ error: "Host not found" });
       // connect applies the actor's access to the host.
       const connection = await ctx.ssh.connect<Client>(hostId, {
         purpose: "vscode",
@@ -289,7 +168,7 @@ export function createProxyRouter(
 
       return res.json({
         sessionId: session.sessionId,
-        iframeUrl: `${ctx.http.baseUrl(req)}/plugin-api/${ctx.pluginId}/session/${session.sessionId}/`,
+        iframeUrl: `${ctx.http.baseUrl(req)}/plugin-api/${ctx.pluginId}/session/${session.sessionId}/open`,
       });
     } catch (err) {
       const message = err instanceof Error ? err.message : "";
@@ -346,7 +225,7 @@ export function createProxyRouter(
    *       404:
    *         description: The host is not one the user can connect to
    */
-  router.get("/workspaces/:hostId", async (req, res) => {
+  router.get("/workspaces/:hostId", mayUse, async (req, res) => {
     const ownerId = ctx.currentActor();
     if (!ownerId) return res.status(401).json({ error: "Not signed in" });
 
@@ -355,7 +234,7 @@ export function createProxyRouter(
       return res.status(400).json({ error: "Invalid hostId" });
 
     try {
-      if (!(await ctx.ssh.resolveHost(hostId)))
+      if (!(await mayConnect(hostId)))
         return res.status(404).json({ error: "Host not found" });
       const [defaultWorkspace, named, recent] = await Promise.all([
         ctx.settings.getHost<string>(hostId, "defaultWorkspace"),
@@ -394,7 +273,7 @@ export function createProxyRouter(
    *       404:
    *         description: Not a session of the signed-in user
    */
-  router.post("/session/:id/stop", async (req, res) => {
+  router.post("/session/:id/stop", mayUse, async (req, res) => {
     const { id } = req.params;
     if (
       !isSessionId(id) ||
@@ -410,104 +289,123 @@ export function createProxyRouter(
     return res.json({ success: true });
   });
 
-  // Everything else under /session/:id is code-server's own web app. Express
-  // has already cut the mount point and `/session/:id` off req.url.
-  router.use("/session/:id", (req, res) => {
-    const { id } = req.params;
+  /**
+   * @openapi
+   * /plugin-api/termix-vscode/session/{id}/open:
+   *   get:
+   *     summary: Open a session's VS Code page
+   *     description: Redirects the session's owner to the page's own address, which carries a ticket for this session only.
+   *     tags:
+   *       - VS Code
+   *     parameters:
+   *       - in: path
+   *         name: id
+   *         required: true
+   *         schema:
+   *           type: string
+   *     responses:
+   *       303:
+   *         description: The page's address
+   *       403:
+   *         description: Without the use permission, or with an API key instead of a login
+   *       404:
+   *         description: Not a session of the signed-in user
+   */
+  router.get("/session/:id/open", mayUse, inPerson, (req, res) => {
+    const id = req.params.id;
     const session = isSessionId(id)
       ? sessionManager.getSessionFor(id, ctx.currentActor())
       : undefined;
     if (!session) {
-      res
-        .status(404)
-        .type("text/plain")
-        .send("Session expired or does not exist");
+      sendText(asResponse(res), 404, "Session expired or does not exist");
       return;
     }
     sessionManager.touch(session);
+    // Core put a token for this plugin's routes in the frame's URL; leaving
+    // through a redirect keeps it out of reach of the page the host serves.
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("Referrer-Policy", "no-referrer");
+    res.setHeader("Location", `../../s/${session.ticket}/`);
+    res.status(303).end();
+  });
+
+  // code-server's own web app. The page is sandboxed and has no login to send,
+  // so core lets these through and the ticket decides.
+  router.use("/s/:ticket", (req, res) => {
+    const request = req as unknown as IncomingMessage;
+    const response = asResponse(res);
+    res.setHeader("Content-Security-Policy", SANDBOX_CSP);
+    res.setHeader("Referrer-Policy", "no-referrer");
+    const session = sessionManager.getSessionByTicket(req.params.ticket);
+    if (!session) {
+      sendText(response, 404, "Session expired or does not exist");
+      return;
+    }
 
     const path = req.url.split("?")[0];
-
     // code-server's relative URLs need the trailing slash on the base.
     if (path === "/" && !req.originalUrl.split("?")[0].endsWith("/")) {
-      const query = req.originalUrl.includes("?")
-        ? req.originalUrl.slice(req.originalUrl.indexOf("?"))
-        : "";
-      res.redirect(301, `${req.baseUrl}/${query}`);
+      res.setHeader("Location", `${session.ticket}/`);
+      res.status(301).end();
       return;
     }
-
-    if (path === WS_SHIM_PATH) {
+    if (path === PAGE_SHIM_PATH) {
       res.setHeader("Content-Type", "application/javascript; charset=utf-8");
       res.setHeader("Cache-Control", "no-store");
-      res.send(WS_SHIM_SOURCE);
+      res.end(PAGE_SHIM_SOURCE);
       return;
     }
-
-    stripCredentials(req);
-
-    if (isDocumentRequest(req, path)) {
-      // The page is rewritten, so it must arrive uncompressed.
-      delete req.headers["accept-encoding"];
-      (req as IncomingMessage & { termix?: unknown }).termix = {
-        base: req.baseUrl,
-        remotePort: session.remotePort,
-      };
-      proxy.web(req as IncomingMessage, res as unknown as ServerResponse, {
-        ...target(session),
-        selfHandleResponse: true,
-      });
+    let cancel = () => {};
+    const done = sessionManager.track(session, () => cancel());
+    if (!done) {
+      sendText(response, 503, "Too many open requests");
       return;
     }
-
-    proxy.web(req as IncomingMessage, res as unknown as ServerResponse, {
-      ...target(session),
-      cookiePathRewrite: `${req.baseUrl}/`,
-    });
+    response.once("finish", done);
+    response.once("close", done);
+    cancel = forwardHttp(request, response, session, log);
   });
 
-  // The page's sockets arrive here through the shim, carrying the session in
-  // `s` and the path code-server asked for in `p`. Core authenticated the
-  // socket and passes that user as userId.
-  ctx.ws.upgrade(WS_ROUTE, async (request, socket, head, userId) => {
-    const req = request as IncomingMessage;
-    const duplex = socket as Duplex;
-    try {
-      const query = new URL(req.url ?? "", "http://localhost").searchParams;
-      const sessionId = query.get("s");
-      const path = query.get("p") ?? "";
-      const session = isSessionId(sessionId)
-        ? sessionManager.getSessionFor(sessionId, userId)
-        : undefined;
+  // The page's sockets arrive here through the shim, with the ticket and the
+  // path code-server asked for in the query. A sandboxed page has no login.
+  ctx.ws.upgrade(
+    WS_ROUTE,
+    async (request, socket, head) => {
+      const req = request as IncomingMessage;
+      const duplex = socket as Duplex;
+      try {
+        const query = new URL(req.url ?? "", "http://localhost").searchParams;
+        const ticket = query.get("ticket");
+        const path = query.get("path") ?? "";
+        const session = sessionManager.getSessionByTicket(ticket);
+        if (
+          !session ||
+          !path.startsWith("/") ||
+          path.startsWith("//") ||
+          /[\u0000-\u001f\u007f\s]/.test(path) ||
+          !(await ctx.rbac.hasFor(session.ownerId, "use")) ||
+          // It may have been stopped while the permission was checked.
+          !sessionManager.getSessionByTicket(ticket)
+        ) {
+          duplex.end(SOCKET_REFUSED);
+          return;
+        }
+        const done = sessionManager.track(session, () => duplex.destroy());
+        if (!done) {
+          duplex.destroy();
+          return;
+        }
+        duplex.once("close", done);
+        forwardUpgrade(req, duplex, head as Buffer, session, path, log);
+      } catch (err) {
+        log(`vscode websocket upgrade failed: ${(err as Error).message}`);
+        duplex.destroy();
+      }
+    },
+    { public: true },
+  );
+}
 
-      if (
-        !session ||
-        !path.startsWith("/") ||
-        path.startsWith("//") ||
-        /[\u0000-\u001f\u007f\s]/.test(path)
-      ) {
-        duplex.destroy();
-        return;
-      }
-      if (!(await ctx.rbac.hasFor(userId, "use"))) {
-        duplex.destroy();
-        return;
-      }
-      // The session may have been stopped while the permission was checked.
-      if (!sessionManager.getSessionFor(session.sessionId, userId)) {
-        duplex.destroy();
-        return;
-      }
-
-      req.url = path;
-      stripCredentials(req);
-      sessionManager.trackSocket(session, duplex);
-      proxy.ws(req, duplex, head as Buffer, target(session));
-    } catch (err) {
-      ctx.log.warn(
-        `vscode websocket upgrade failed: ${(err as Error).message}`,
-      );
-      duplex.destroy();
-    }
-  });
+function asResponse(res: unknown): ServerResponse {
+  return res as ServerResponse;
 }

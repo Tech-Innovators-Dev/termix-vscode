@@ -1,5 +1,39 @@
 # Changelog
 
+## 2.0.0
+
+Needs Termix 26.12.2 or newer. Termix 26.11.1 and older keep 1.1.1. Install this version over the old one: uninstalling first deletes the plugin's settings.
+
+### Added
+
+- A tab whose session ended says so and offers to open it again.
+
+### Changed
+
+- Runs on plugin API 2: the backend in its own process, the tab in a sandboxed frame.
+- Asks for the `hosts:read` capability, for the named workspaces in the command palette and to check access to a host.
+- VS Code asks in the tab before it opens a link, saves a file to your computer, or pastes from a menu.
+- Closing the browser ends the session within seconds instead of after 15 idle minutes.
+
+### Fixed
+
+- Termix 26.11.2 and newer no longer refuse the plugin as made for an older Termix.
+- Opening VS Code no longer fails when another program on the host takes the chosen port first; it tries another one.
+- Stopping a session on a host without `setsid`, such as macOS, no longer leaves code-server's child processes running.
+
+### Security
+
+- The VS Code page runs in an origin of its own. Nothing served by a host can use your Termix login any more.
+- A host can no longer set cookies for Termix or clear them, and gets none of the headers a proxy adds about you.
+- code-server asks for a password, a random one per session that the plugin uses by itself, so other users of the host can no longer open your editor and terminal.
+- The session's folder on the host is closed to other users.
+- Logging out, or losing the permission or the access to the host, ends open sessions.
+- API keys can no longer start or open a session.
+
+### Removed
+
+- In the sandbox, VS Code cannot show Markdown previews and extension pages, or open new windows.
+
 ## 1.1.1
 
 ### Changed
