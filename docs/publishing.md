@@ -35,6 +35,6 @@ release that is overwritten after review drops out of the registry until it is s
 
 ## Before each release
 
-- `npm ci && npm test && npm run typecheck && npm run validate && npm run build && npm run format:check`
-- `npm run notice:check` (run `npm run notice` if a bundled dependency changed)
-- With a real code-server and Termix available, also run the opt-in tiers described in the README.
+- `npm ci && npm run build && npm test && npm run typecheck && npm run validate && npm run format:check`
+- `npm run notice:check` after the build (run `npm run notice` if a bundled dependency changed)
+- Install the package on a real Termix and open a host with code-server: the tests use a stand-in for both.

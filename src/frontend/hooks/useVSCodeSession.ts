@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { usePluginApi } from "@termix-ssh/plugin-sdk/frontend";
+import { usePluginApi, type TermixApp } from "@termix-ssh/plugin-sdk/frontend";
+import { holdLease } from "../lease.js";
 
 export interface SessionState {
   status:
@@ -10,7 +11,8 @@ export interface SessionState {
     | "not_installed"
     | "workspace_missing"
     | "workspace_unsupported"
-    | "too_many";
+    | "too_many"
+    | "ended";
   iframeUrl: string | null;
   sessionId: string | null;
   errorMessage: string | null;
@@ -51,6 +53,7 @@ function errorDetails(err: unknown): { code?: string; message: string } {
  * caller has not decided yet, so nothing starts.
  */
 export function useVSCodeSession(
+  wsUrl: TermixApp["wsUrl"],
   hostId: string | undefined,
   workspacePath?: string | null,
 ) {
@@ -63,6 +66,7 @@ export function useVSCodeSession(
   // The session this hook owns, and which launch attempt may still claim it.
   const sessionRef = useRef<string | null>(null);
   const attemptRef = useRef(0);
+  const dropLeaseRef = useRef<() => void>(() => undefined);
 
   const stop = useCallback(async (sessionId: string) => {
     try {
@@ -74,6 +78,8 @@ export function useVSCodeSession(
 
   const release = useCallback(() => {
     attemptRef.current++;
+    dropLeaseRef.current();
+    dropLeaseRef.current = () => undefined;
     const sessionId = sessionRef.current;
     sessionRef.current = null;
     if (sessionId) void stop(sessionId);
@@ -102,6 +108,10 @@ export function useVSCodeSession(
         return;
       }
       sessionRef.current = data.sessionId;
+      dropLeaseRef.current = holdLease(wsUrl, data.sessionId, () => {
+        sessionRef.current = null;
+        setState({ ...IDLE, status: "ended" });
+      });
       setState({
         status: "running",
         iframeUrl: data.iframeUrl,
@@ -117,7 +127,7 @@ export function useVSCodeSession(
         errorMessage: message || null,
       });
     }
-  }, [hostId, workspacePath, release, stop]);
+  }, [wsUrl, hostId, workspacePath, release, stop]);
 
   const terminate = useCallback(() => {
     release();

@@ -4,15 +4,18 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  statSync,
   utimesSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { RemoteVSCodeAgent } from "../../src/backend/remote-agent.js";
 import { RemoteScripts } from "../../src/backend/remote-scripts.js";
-import { VSCodeSessionManager } from "../../src/backend/session-manager.js";
+import {
+  MAX_TRANSFERS,
+  VSCodeSessionManager,
+} from "../../src/backend/session-manager.js";
 
 const STUB = path.resolve(import.meta.dirname, "support/stub-code-server");
 const SESSION = "fedcba9876543210";
@@ -42,6 +45,7 @@ async function sessionWith(
         .padStart(16, "0"),
       port: 1,
       pid: 1,
+      cookie: "",
     }),
   );
   const kill = vi
@@ -65,8 +69,7 @@ describe("idle reaping", () => {
     const busy = await sessionWith(manager, "a");
     const recent = await sessionWith(manager, "a");
 
-    const socket = new PassThrough();
-    manager.trackSocket(busy.session, socket);
+    const done = manager.track(busy.session, () => undefined)!;
 
     now += 10 * 60_000;
     manager.touch(recent.session);
@@ -79,8 +82,7 @@ describe("idle reaping", () => {
     expect(manager.getSessionFor(recent.session.sessionId, "a")).toBeDefined();
 
     // Closing the last socket starts the idle clock from that moment.
-    socket.destroy();
-    await new Promise((r) => setImmediate(r));
+    done();
     now += 14 * 60_000;
     expect(await manager.reapIdle(15 * 60_000)).toEqual([
       recent.session.sessionId,
@@ -93,6 +95,26 @@ describe("idle reaping", () => {
   });
 });
 
+test("a session can only have so many requests and sockets open", async () => {
+  const manager = new VSCodeSessionManager();
+  const { session } = await sessionWith(manager, "a");
+  const open = Array.from({ length: MAX_TRANSFERS }, () =>
+    manager.track(session, () => undefined),
+  );
+  expect(open.every(Boolean)).toBe(true);
+  expect(manager.track(session, () => undefined)).toBeNull();
+  open[0]!();
+  expect(manager.track(session, () => undefined)).not.toBeNull();
+});
+
+test("shutting down asks every host to finish by itself", async () => {
+  const manager = new VSCodeSessionManager();
+  const { session, kill, disconnect } = await sessionWith(manager, "a");
+  await manager.disposeAll();
+  expect(kill).toHaveBeenCalledWith(session.sessionId, { background: true });
+  expect(disconnect).toHaveBeenCalledOnce();
+});
+
 describe("connection loss and heartbeats", () => {
   test("an SSH close releases the session, its sockets and its connection exactly once", async () => {
     const manager = new VSCodeSessionManager();
@@ -100,12 +122,12 @@ describe("connection loss and heartbeats", () => {
       manager,
       "a",
     );
-    const socket = new PassThrough();
-    manager.trackSocket(session, socket);
+    const end = vi.fn();
+    manager.track(session, end);
 
     client.emit("close");
     expect(manager.size).toBe(0);
-    expect(socket.destroyed).toBe(true);
+    expect(end).toHaveBeenCalledOnce();
     expect(disconnect).toHaveBeenCalledOnce();
     // No remote command can run over a dead connection; the host's watchdog does it.
     expect(kill).not.toHaveBeenCalled();
@@ -149,6 +171,7 @@ describe("connection loss and heartbeats", () => {
           sessionId: (++n).toString(16).padStart(16, "0"),
           port: 1,
           pid: 1,
+          cookie: "",
         };
       },
     );
@@ -205,6 +228,7 @@ describe("the host-side watchdog", () => {
         binaryPath: STUB,
         sessionId: SESSION,
         workspacePath: "~",
+        password: "the-password",
         watchdogIntervalSec: 1,
         heartbeatTimeoutMin: 1,
       }),
@@ -239,6 +263,42 @@ describe("the host-side watchdog", () => {
     } finally {
       sh(RemoteScripts.terminateSession(SESSION), home);
     }
+  }, 30_000);
+
+  test("the session's folder is closed to other users of the host", async () => {
+    const home = mkdtempSync(path.join(tmpdir(), "vsc-mode-"));
+    const { dir } = await launch(home);
+    try {
+      expect(statSync(dir).mode & 0o777).toBe(0o700);
+    } finally {
+      sh(RemoteScripts.terminateSession(SESSION), home);
+    }
+  }, 30_000);
+
+  test("a heartbeat fails once the server is gone, whoever has its port now", async () => {
+    const home = mkdtempSync(path.join(tmpdir(), "vsc-beat-"));
+    const { pid } = await launch(home);
+    try {
+      const beat = () => sh(RemoteScripts.heartbeat(SESSION), home).stdout;
+      expect(beat()).toContain("BEAT");
+      spawnSync("kill", ["-KILL", pid]);
+      for (let i = 0; i < 20 && alive(pid); i++) await sleep(100);
+      expect(beat()).not.toContain("BEAT");
+    } finally {
+      sh(RemoteScripts.terminateSession(SESSION), home);
+    }
+  }, 30_000);
+
+  test("in the background it answers at once, and the host still ends everything", async () => {
+    const home = mkdtempSync(path.join(tmpdir(), "vsc-wd3-"));
+    const { dir, pid } = await launch(home);
+    const child = await childOf(home);
+    const before = Date.now();
+    sh(RemoteScripts.terminateSession(SESSION, { background: true }), home);
+    expect(Date.now() - before).toBeLessThan(400);
+    for (let i = 0; i < 50 && existsSync(dir); i++) await sleep(100);
+    expect(existsSync(dir)).toBe(false);
+    expect([alive(pid), alive(child)]).toEqual([false, false]);
   }, 30_000);
 
   test("terminate stops the server and the watchdog exits with it", async () => {

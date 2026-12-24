@@ -1,10 +1,13 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   usePluginApi,
   useTranslation,
   type TabProps,
+  type TermixApp,
 } from "@termix-ssh/plugin-sdk/frontend";
 import { useVSCodeSession } from "../hooks/useVSCodeSession.js";
+import { LimitsNotice } from "./LimitsNotice.js";
+import { PageRequestBar } from "./PageRequestBar.js";
 import { WorkspaceChooser, type WorkspaceInfo } from "./WorkspaceChooser.js";
 
 function Centered({ children }: { children: React.ReactNode }) {
@@ -21,11 +24,19 @@ interface TabData {
   prompt?: boolean;
 }
 
+/** With a wildcard, since the page's sandboxed origin never matches a named one. */
+const PAGE_ALLOW = "clipboard-write *";
+
 type Problem = { path: string; kind: "missing" | "unsupported" };
 
 const FALLBACK: WorkspaceInfo = { default: "~", named: [], recent: [] };
 
-export function VSCodeTab({ tab, host, isVisible }: TabProps) {
+export function VSCodeTab({
+  tab,
+  host,
+  isVisible,
+  wsUrl,
+}: TabProps & Pick<TermixApp, "wsUrl">) {
   const { t } = useTranslation();
   const api = usePluginApi();
   const data = (tab?.data ?? {}) as TabData;
@@ -39,7 +50,9 @@ export function VSCodeTab({ tab, host, isVisible }: TabProps) {
   const [problem, setProblem] = useState<Problem | undefined>();
   const [infoVersion, setInfoVersion] = useState(0);
 
-  const session = useVSCodeSession(host?.id, chosen);
+  const frame = useRef<HTMLIFrameElement>(null);
+
+  const session = useVSCodeSession(wsUrl, host?.id, chosen);
 
   useEffect(() => {
     // A workspace the tab was opened with needs no lookup, until it fails and
@@ -175,6 +188,24 @@ export function VSCodeTab({ tab, host, isVisible }: TabProps) {
     );
   }
 
+  if (status === "ended") {
+    return (
+      <Centered>
+        <h3 className="text-sm font-medium">{t("tab.ended")}</h3>
+        <p className="max-w-md text-xs text-muted-foreground">
+          {t("tab.endedDetail")}
+        </p>
+        <button
+          type="button"
+          className="border border-border px-3 py-1 text-xs"
+          onClick={() => void retry()}
+        >
+          {t("tab.relaunch")}
+        </button>
+      </Centered>
+    );
+  }
+
   if (status === "error" || !iframeUrl) {
     return (
       <Centered>
@@ -198,12 +229,19 @@ export function VSCodeTab({ tab, host, isVisible }: TabProps) {
   }
 
   return (
-    <iframe
-      title={t("tab.title")}
-      src={iframeUrl}
-      className="h-full w-full border-0"
-      style={{ display: isVisible ? "block" : "none" }}
-      allow="clipboard-read; clipboard-write"
-    />
+    <div
+      className="h-full w-full flex-col"
+      style={{ display: isVisible ? "flex" : "none" }}
+    >
+      <LimitsNotice />
+      <PageRequestBar key={iframeUrl} frame={frame} />
+      <iframe
+        ref={frame}
+        title={t("tab.title")}
+        src={iframeUrl}
+        className="min-h-0 w-full flex-1 border-0"
+        allow={PAGE_ALLOW}
+      />
+    </div>
   );
 }

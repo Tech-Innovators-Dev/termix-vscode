@@ -1,0 +1,48 @@
+{
+  "$schema": "https://raw.githubusercontent.com/Termix-SSH/Termix/main/scripts/authz/authz.schema.json",
+  "seed": [],
+  "routes": {
+    "POST /plugin-api/termix-vscode/session/start": {
+      "access": "user",
+      "permission": "termix-vscode.use",
+      "resource": { "kind": "host", "min": "connect" },
+      "body": { "hostId": "{{host}}" },
+      "allowed": "any",
+      "note": "Starting needs a host with code-server. An API key gets 403"
+    },
+    "GET /plugin-api/termix-vscode/session/:id/open": {
+      "access": "user",
+      "permission": "termix-vscode.use",
+      "allowed": "any",
+      "note": "Only the user who started the session; anyone else gets 404 and an API key 403"
+    },
+    "POST /plugin-api/termix-vscode/session/:id/stop": {
+      "access": "user",
+      "permission": "termix-vscode.use",
+      "allowed": "any",
+      "note": "Only the user who started the session; anyone else gets 404"
+    },
+    "GET /plugin-api/termix-vscode/workspaces/:hostId": {
+      "access": "user",
+      "permission": "termix-vscode.use",
+      "resource": { "kind": "host", "min": "connect" },
+      "params": { "hostId": "host" }
+    },
+    "ALL /plugin-api/termix-vscode/s/:ticket": {
+      "access": "public",
+      "expect": { "anon": "refuse" },
+      "unlisted": "Mounted with router.use, which the list of served routes leaves out",
+      "note": "The ticket the open route hands out is the login; the page is sandboxed and has none of its own"
+    },
+    "WS /plugin-ws/termix-vscode/lease": {
+      "access": "user",
+      "allowed": "any",
+      "note": "Any signed-in user may connect; closes with 4404 unless the session in the query is their own, and with 4403 for an API key or without termix-vscode.use or connect access to its host"
+    },
+    "WS /plugin-ws/termix-vscode/vscode": {
+      "access": "public",
+      "expect": { "anon": "refuse" },
+      "note": "Same ticket, in the query"
+    }
+  }
+}

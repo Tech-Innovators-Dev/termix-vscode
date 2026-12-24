@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 const SESSION_ID_PATTERN = /^[0-9a-f]{16}$/;
 
 export function isSessionId(value: unknown): value is string {
@@ -36,6 +38,7 @@ export const RemoteScripts = {
     binaryPath: string;
     sessionId: string;
     workspacePath: string;
+    password: string;
     /** How often the remote watchdog looks at the heartbeat file. */
     watchdogIntervalSec?: number;
     /** Whole minutes without a heartbeat before the watchdog stops the server. */
@@ -47,6 +50,8 @@ export const RemoteScripts = {
       1,
       Math.trunc(options.heartbeatTimeoutMin ?? 3),
     );
+    // Given both, code-server uses the hash, also over one in the user's own config.
+    const hashed = createHash("sha256").update(options.password).digest("hex");
     return `
     BIN=${shQuote(options.binaryPath)}
     WORKSPACE=${shQuote(options.workspacePath)}
@@ -69,7 +74,7 @@ export const RemoteScripts = {
     fi
 
     SESSION_DIR="$HOME/.termix/vscode/${options.sessionId}"
-    mkdir -p "$SESSION_DIR" || exit 1
+    mkdir -p -m 700 "$SESSION_DIR" || exit 1
     PID_FILE="$SESSION_DIR/server.pid"
     LOG_FILE="$SESSION_DIR/server.log"
 
@@ -95,12 +100,15 @@ export const RemoteScripts = {
     PORT="$(get_free_port)"
 
     # A session of its own, so stopping it takes the node children with it.
+    # macOS has no setsid; there job control gives each background job its own group.
     RUNNER=""
-    if command -v setsid >/dev/null 2>&1; then RUNNER="setsid"; fi
+    if command -v setsid >/dev/null 2>&1; then RUNNER="setsid"; else set -m; fi
 
-    $RUNNER nohup "$BIN" \\
+    # In the environment, which other users of the host cannot read.
+    PASSWORD=${shQuote(options.password)} HASHED_PASSWORD=${shQuote(hashed)} \\
+      $RUNNER nohup "$BIN" \\
       --bind-addr "127.0.0.1:$PORT" \\
-      --auth none \\
+      --auth password \\
       --disable-telemetry \\
       --disable-update-check \\
       --disable-workspace-trust \\
@@ -144,6 +152,19 @@ export const RemoteScripts = {
     PID="$(cat "$SESSION_DIR/server.pid" 2>/dev/null)"
     PORT=${port}
     COUNT=0
+    UP=0
+
+    answers() {
+      if command -v curl >/dev/null 2>&1; then
+        STATUS="$(curl -s -m 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT" || true)"
+        [ "$STATUS" = "200" ] || [ "$STATUS" = "302" ]
+      elif command -v nc >/dev/null 2>&1; then
+        nc -z 127.0.0.1 "$PORT" >/dev/null 2>&1
+      else
+        # Nothing to probe with: give it a moment and let the tunnel find out.
+        sleep 2
+      fi
+    }
 
     while [ $COUNT -lt ${Math.trunc(maxRetries)} ]; do
       if ! kill -0 "$PID" 2>/dev/null; then
@@ -151,22 +172,14 @@ export const RemoteScripts = {
         tail -n 20 "$SESSION_DIR/server.log" 2>/dev/null
         exit 1
       fi
-      if command -v curl >/dev/null 2>&1; then
-        STATUS="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT" || true)"
-        if [ "$STATUS" = "200" ] || [ "$STATUS" = "302" ]; then
+      # Someone else may have taken the port first. code-server then exits, so
+      # wait until it says it has the port, or has lived on long enough.
+      if answers; then
+        UP=$((UP + 1))
+        if [ $UP -ge 8 ] || grep -q "listening on .*:$PORT" "$SESSION_DIR/server.log" 2>/dev/null; then
           echo "READY"
           exit 0
         fi
-      elif command -v nc >/dev/null 2>&1; then
-        if nc -z 127.0.0.1 "$PORT" >/dev/null 2>&1; then
-          echo "READY"
-          exit 0
-        fi
-      else
-        # Nothing to probe with: give it a moment and let the tunnel find out.
-        sleep 2
-        echo "READY"
-        exit 0
       fi
       sleep 0.4
       COUNT=$((COUNT + 1))
@@ -180,14 +193,22 @@ export const RemoteScripts = {
 
   heartbeat: (sessionId: string) => {
     assertSessionId(sessionId);
-    return `touch "$HOME/.termix/vscode/${sessionId}/heartbeat" 2>/dev/null && echo "BEAT"`;
+    // Once the server is gone, another user of the host could take over its port.
+    return `
+    SESSION_DIR="$HOME/.termix/vscode/${sessionId}"
+    kill -0 "$(cat "$SESSION_DIR/server.pid" 2>/dev/null)" 2>/dev/null &&
+      touch "$SESSION_DIR/heartbeat" 2>/dev/null && echo "BEAT"
+  `;
   },
 
-  terminateSession: (sessionId: string) => {
+  /** With `background` the host waits for the server's exit by itself. */
+  terminateSession: (
+    sessionId: string,
+    options: { background?: boolean } = {},
+  ) => {
     assertSessionId(sessionId);
     return `
     SESSION_DIR="$HOME/.termix/vscode/${sessionId}"
-    PID_FILE="$SESSION_DIR/server.pid"
 
     if [ -f "$SESSION_DIR/watchdog.pid" ]; then
       WATCHER="$(cat "$SESSION_DIR/watchdog.pid")"
@@ -197,18 +218,26 @@ export const RemoteScripts = {
       esac
     fi
 
-    if [ -f "$PID_FILE" ]; then
-      PID="$(cat "$PID_FILE")"
-      case "$PID" in
-        ''|*[!0-9]*) ;;
-        *)
-          kill -s TERM -- "-$PID" 2>/dev/null || kill -TERM "$PID" 2>/dev/null || true
-          sleep 0.5
-          kill -s KILL -- "-$PID" 2>/dev/null || kill -KILL "$PID" 2>/dev/null || true
-          ;;
-      esac
+    PID="$(cat "$SESSION_DIR/server.pid" 2>/dev/null)"
+    case "$PID" in
+      ''|*[!0-9]*) PID="" ;;
+      *) kill -s TERM -- "-$PID" 2>/dev/null || kill -TERM "$PID" 2>/dev/null || true ;;
+    esac
+
+    FINISH='
+    if [ -n "$1" ]; then
+      sleep 0.5
+      kill -s KILL -- "-$1" 2>/dev/null || kill -KILL "$1" 2>/dev/null
     fi
-    rm -rf "$SESSION_DIR"
+    rm -rf "$2"
+    '
+    ${
+      options.background
+        ? `RUNNER=""
+    if command -v setsid >/dev/null 2>&1; then RUNNER="setsid"; fi
+    $RUNNER nohup sh -c "$FINISH" sh "$PID" "$SESSION_DIR" </dev/null >/dev/null 2>&1 &`
+        : `sh -c "$FINISH" sh "$PID" "$SESSION_DIR"`
+    }
     echo "TERMINATED"
   `;
   },

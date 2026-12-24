@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
@@ -69,6 +69,7 @@ test("session ids must be 16 hex characters", () => {
       binaryPath: "x",
       sessionId: "bad",
       workspacePath: "~",
+      password: "the-password",
     }),
   );
   assert.throws(() => RemoteScripts.checkReadiness(SESSION, 0));
@@ -91,7 +92,7 @@ test("launch and terminate treat paths as data", async () => {
   const bin = path.join(home, "it's a stub");
   writeFileSync(
     bin,
-    `#!/bin/sh\nprintf '%s\\n' "$@" > "${home}/args.txt"\nexec sleep 30\n`,
+    `#!/bin/sh\nprintf '%s\\n' "$PASSWORD" > "${home}/password.txt"\nprintf '%s\\n' "$@" > "${home}/args.txt"\nexec sleep 30\n`,
   );
   chmodSync(bin, 0o755);
 
@@ -103,6 +104,7 @@ test("launch and terminate treat paths as data", async () => {
       binaryPath: bin,
       sessionId: SESSION,
       workspacePath: `~/proj'; touch ${marker}; '`,
+      password: "the-password",
     }),
     home,
   );
@@ -114,7 +116,13 @@ test("launch and terminate treat paths as data", async () => {
     .trimEnd()
     .split("\n");
   assert.equal(args.at(-1), `${home}/proj'; touch ${marker}; '`);
-  assert.ok(args.includes("--auth") && args.includes("none"));
+  assert.equal(args[args.indexOf("--auth") + 1], "password");
+  // Arguments are visible to every user of the host, the environment is not.
+  assert.equal(
+    readFileSync(path.join(home, "password.txt"), "utf8"),
+    "the-password\n",
+  );
+  assert.ok(!args.join(" ").includes("the-password"));
   // Each session has its own data directory (code-server would otherwise hand a
   // second launch to a running instance), sharing settings and extensions.
   const dataDir = args[args.indexOf("--user-data-dir") + 1];
@@ -154,6 +162,40 @@ test("readiness reports a dead server with its log", () => {
   assert.match(result.stdout, /boom: address in use/);
 });
 
+test("a port someone else took first is not mistaken for code-server", async () => {
+  const home = mkdtempSync(path.join(tmpdir(), "vsc-race-"));
+  const dir = path.join(home, ".termix", "vscode", SESSION);
+  mkdirSync(dir, { recursive: true });
+  const thief = spawn(process.execPath, [
+    "-e",
+    `require("http").createServer((q, s) => s.end("mine")).listen(0, "127.0.0.1", function () { console.log(this.address().port) })`,
+  ]);
+  const server = spawn("sleep", ["1.5"]);
+  try {
+    const port = Number(
+      await new Promise((resolve) => thief.stdout.once("data", resolve)),
+    );
+    writeFileSync(path.join(dir, "server.pid"), `${server.pid}\n`);
+    writeFileSync(
+      path.join(dir, "server.log"),
+      `listen EADDRINUSE: address already in use 127.0.0.1:${port}\n`,
+    );
+    const ready = await new Promise<string>((resolve) => {
+      const sh = spawn("sh", ["-s"], {
+        env: { PATH: process.env.PATH, HOME: home },
+      });
+      let out = "";
+      sh.stdout.on("data", (chunk) => (out += chunk));
+      sh.on("close", () => resolve(out));
+      sh.stdin.end(RemoteScripts.checkReadiness(SESSION, port));
+    });
+    expect(ready).toMatch(/^DIED/);
+  } finally {
+    thief.kill();
+    server.kill();
+  }
+}, 20_000);
+
 test("a workspace that is not on the host stops the launch before anything starts", () => {
   const home = mkdtempSync(path.join(tmpdir(), "vsc-nows-"));
   const result = runSh(
@@ -161,6 +203,7 @@ test("a workspace that is not on the host stops the launch before anything start
       binaryPath: "/bin/true",
       sessionId: SESSION,
       workspacePath: "~/missing",
+      password: "the-password",
     }),
     home,
   );
@@ -183,6 +226,7 @@ test("XDG_DATA_HOME decides where the shared settings live", () => {
       binaryPath: bin,
       sessionId: SESSION,
       workspacePath: "~",
+      password: "the-password",
     }),
     env: { PATH: process.env.PATH, HOME: home, XDG_DATA_HOME: xdg },
     encoding: "utf8",
@@ -204,6 +248,7 @@ test("a plain file is refused (code-server would open an empty window), a .code-
       binaryPath: "/bin/true",
       sessionId: SESSION,
       workspacePath: "~/notes.txt",
+      password: "the-password",
     }),
     home,
   );
@@ -217,6 +262,7 @@ test("a plain file is refused (code-server would open an empty window), a .code-
       binaryPath: "/bin/true",
       sessionId: SESSION,
       workspacePath: "~/a.code-workspace",
+      password: "the-password",
     }),
     home,
   );

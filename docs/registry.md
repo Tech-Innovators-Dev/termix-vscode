@@ -19,20 +19,20 @@ Anyone with the private key can sign plugins your registry's users will trust.
 ```bash
 npm ci && npm run build && npm run validate && npm run pack
 TERMIX_PLUGIN_SIGNING_KEY="$(cat ~/.config/termix-vscode-signing/termix-plugin-signing.key)" \
-  npx termix-plugin sign termix-vscode-1.1.0.tmxplug
-npx termix-plugin verify termix-vscode-1.1.0.tmxplug --key <public key>
+  npx termix-plugin sign termix-vscode-X.Y.Z.tmxplug
+npx termix-plugin verify termix-vscode-X.Y.Z.tmxplug --key <public key>
 ```
 
-`sign` writes `termix-vscode-1.1.0.tmxplug.sig`. Upload the `.tmxplug` to a place with an **https** URL, such as a GitHub
+`sign` writes `termix-vscode-X.Y.Z.tmxplug.sig`. Upload the `.tmxplug` to a place with an **https** URL, such as a GitHub
 release.
 
 ## 3. Add it to the index
 
 ```bash
 node scripts/build-registry-index.mjs \
-  --file termix-vscode-1.1.0.tmxplug \
+  --file termix-vscode-X.Y.Z.tmxplug \
   --public-key <public key> \
-  --url https://github.com/<owner>/<repo>/releases/download/v1.1.0/termix-vscode-1.1.0.tmxplug \
+  --url https://github.com/<owner>/<repo>/releases/download/vX.Y.Z/termix-vscode-X.Y.Z.tmxplug \
   --registry <short-id> --name "<Registry name>" \
   --out index.json
 ```
@@ -55,7 +55,7 @@ then **Trust and add**. The plugin appears in Browse; install it and review the 
 mode can stay off.
 
 If the plugin was installed from a file before, uninstall that copy first: a plugin only updates from the registry it
-came from.
+came from. Uninstalling also deletes the plugin's host settings and recent workspaces, so note them down before.
 
 ## What Termix checks
 

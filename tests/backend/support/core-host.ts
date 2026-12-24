@@ -1,13 +1,17 @@
 /**
  * A stand-in for the parts of Termix core a plugin's HTTP and socket routes
- * pass through. The logic mirrors core 26.10.5 (src/backend/plugins/http.ts,
- * plugins/ws.ts, utils/ws-auth.ts, database/routes/plugin-api-routes.ts):
+ * pass through. The logic mirrors core 26.12.2 (src/backend/plugins/http.ts,
+ * plugins/ws.ts, plugins/sandbox/bridge.ts, utils/auth-manager.ts):
  *
  *   - /plugin-api/<id>/… is dispatched through `app.use("/plugin-api")` and
  *     `router.use("/:pluginId")`, behind a cookie/Bearer login check that sets
- *     the acting user;
+ *     the acting user. A sandboxed frame's first GET logs in with `_frameToken`,
+ *     which core strips, and a declared public path needs no login at all;
+ *   - the plugin process sees paths from its own router down, without Termix's
+ *     login headers;
  *   - /plugin-ws/<id>/<path> matches a registered path EXACTLY (no params, no
- *     wildcards), authenticates, and hands the raw upgrade plus the user id.
+ *     wildcards), authenticates unless it is public, and hands over the raw
+ *     upgrade plus the user id.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import http from "node:http";
@@ -15,6 +19,7 @@ import type { AddressInfo } from "node:net";
 import type { Duplex } from "node:stream";
 import express from "express";
 import type { Request, Response, NextFunction, Router } from "express";
+import { WebSocketServer, type WebSocket } from "ws";
 import { createMockCtx } from "@termix-ssh/plugin-sdk/testing";
 import type { PluginContext } from "@termix-ssh/plugin-sdk/backend";
 import manifest from "../../../manifest.json" with { type: "json" };
@@ -31,6 +36,8 @@ export interface CoreHostOptions {
   ssh: FakeSshServer;
   /** token -> user id. A cookie `jwt=<token>` authenticates as that user. */
   users: Record<string, string>;
+  /** API key token -> user id. `Authorization: Bearer <token>` acts as that user. */
+  apiKeys?: Record<string, string>;
   /** user id -> short permission names held. Missing = everything. */
   permissions?: Record<string, string[]>;
   /** host-scope plugin settings, keyed "<hostId>:<key>". */
@@ -49,6 +56,8 @@ export interface CoreHost {
   wsPaths: () => string[];
   runScheduled: () => Promise<void>;
   scheduledCount: () => number;
+  /** Ends a login: core closes the sockets it opened with 1008, and cuts one that never answers. */
+  endLogin: (token: string) => void;
   /** Runs what the plugin registered with ctx.settings.onValidate("host"). */
   validateHostSettings: (
     values: Record<string, unknown>,
@@ -91,6 +100,7 @@ export async function startCoreHost(
 ): Promise<CoreHost> {
   const actor = new AsyncLocalStorage<string>();
   let innerRouter: Router | null = null;
+  let publicPaths: RegExp[] = [];
 
   const mock = createMockCtx({
     pluginId: manifest.id,
@@ -98,7 +108,13 @@ export async function startCoreHost(
     capabilities: manifest.capabilities as never,
     router: () => (innerRouter = express.Router()),
     baseUrl: "http://placeholder",
+    sandbox: true,
   } as never);
+
+  const loginSockets = new Map<string, Set<WebSocket>>();
+  const sockets = new WebSocketServer({ noServer: true });
+  const knowsHost = (hostId: number) =>
+    !options.knownHosts || options.knownHosts.includes(hostId);
 
   const heldBy = (userId: string, permission: string) => {
     const held = options.permissions?.[userId];
@@ -110,11 +126,21 @@ export async function startCoreHost(
     currentActor: () => actor.getStore(),
     http: {
       ...mock.ctx.http,
-      router: mock.ctx.http.router,
-      baseUrl: (req: Request) => `${req.protocol}://${req.headers.host}`,
+      router: (routerOptions?: { public?: readonly string[] }) => {
+        publicPaths = (routerOptions?.public ?? []).map(
+          (path) =>
+            new RegExp(
+              `^${path.replace(/:[^/]+/g, "[^/]+").replace(/\/\*$/, "(?:/.*)?")}$`,
+            ),
+        );
+        return mock.ctx.http.router(routerOptions as never);
+      },
+      baseUrl: (req: Request) => `http://${req.headers.host}`,
     },
     rbac: {
       ...mock.ctx.rbac,
+      has: async (permission: string) =>
+        heldBy(actor.getStore() ?? "", permission),
       hasFor: async (userId: string, permission: string) =>
         heldBy(userId, permission),
       require:
@@ -125,6 +151,12 @@ export async function startCoreHost(
           res.status(403).json({ error: "Forbidden" });
         },
     },
+    hosts: {
+      ...mock.ctx.hosts,
+      checkAccess: async (hostId: number) => ({
+        hasAccess: knowsHost(hostId),
+      }),
+    },
     settings: {
       ...mock.ctx.settings,
       getHost: async (hostId: number | string, key: string) =>
@@ -133,35 +165,51 @@ export async function startCoreHost(
     ssh: {
       ...mock.ctx.ssh,
       connect: async () => options.ssh.connect(),
-      resolveHost: async (hostId: number) =>
-        !options.knownHosts || options.knownHosts.includes(hostId)
-          ? { id: hostId }
-          : null,
     },
   }) as PluginContext;
 
   await options.activate(ctx);
   if (!innerRouter) throw new Error("plugin did not call ctx.http.router()");
 
-  const pluginRouter = express.Router();
-  pluginRouter.use((req, res, next) => {
-    const token = req.headers.cookie?.match(/(?:^|;\s*)jwt=([^;]+)/)?.[1];
-    const userId = token ? options.users[decodeURIComponent(token)] : undefined;
-    if (!userId)
+  const pluginProcess = express();
+  pluginProcess.use(innerRouter);
+
+  const dispatcher = express.Router();
+  dispatcher.use("/:pluginId", (req, res) => {
+    if (req.params.pluginId !== manifest.id) return void res.status(404).end();
+    const url = new URL(req.url, "http://core");
+    let token = req.headers.cookie?.match(/(?:^|;\s*)jwt=([^;]+)/)?.[1];
+    if (!token && req.method === "GET") {
+      token = url.searchParams.get("_frameToken") ?? undefined;
+      url.searchParams.delete("_frameToken");
+    }
+    const isPublic = publicPaths.some((path) => path.test(url.pathname));
+    const key = /^Bearer (.+)$/.exec(req.headers.authorization ?? "")?.[1];
+    const keyOwner = key ? options.apiKeys?.[key] : undefined;
+    const userId =
+      keyOwner ??
+      (token ? options.users[decodeURIComponent(token)] : undefined);
+    if (keyOwner && !isPublic) Object.assign(req, { apiKeyId: key });
+    if (!isPublic && !userId)
       return void res
         .status(401)
         .json({ error: "Missing authentication token" });
-    actor.run(userId, next);
-  });
-  pluginRouter.use(innerRouter);
-
-  const dispatcher = express.Router();
-  dispatcher.use("/:pluginId", (req, res, next) => {
-    if (req.params.pluginId !== manifest.id) return void res.status(404).end();
-    pluginRouter(req, res, next);
+    delete req.headers.cookie;
+    delete req.headers.authorization;
+    res.setHeader("Content-Security-Policy", "frame-ancestors 'self'");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    if (req.headers.origin === "null")
+      res.setHeader("Access-Control-Allow-Origin", "null");
+    if (!isPublic) req.url = url.pathname + url.search;
+    req.originalUrl = req.url;
+    req.baseUrl = "";
+    const run = () => pluginProcess(req, res);
+    if (isPublic) actor.exit(run);
+    else actor.run(userId!, run);
   });
   const app = express();
   app.use("/plugin-api", dispatcher);
+  app.get("/", (_req, res) => void res.type("html").send("<!doctype html>"));
 
   const server = http.createServer(app);
   server.on("upgrade", (req, socket, head) => {
@@ -175,16 +223,38 @@ export async function startCoreHost(
       match && match[1] === manifest.id
         ? mock.wsRoutes.find((candidate) => candidate.path === match[2])
         : undefined;
-    if (!route?.upgrade) return reject(404);
+    if (!route) return reject(404);
 
     const token = tokenFromUpgrade(req);
-    const userId = token ? options.users[token] : undefined;
-    if (!userId) return reject(401);
-    if (req.headers.cookie && !cookieOriginAllowed(req))
-      delete req.headers.cookie;
+    const keyOwner = token ? options.apiKeys?.[token] : undefined;
+    const userId = keyOwner ?? (token ? options.users[token] : undefined);
+    const isPublic = route.options?.public === true;
+    if (!isPublic && !userId) return reject(401);
+    delete req.headers.cookie;
+    delete req.headers.authorization;
 
+    if (route.handler) {
+      const { handler } = route;
+      sockets.handleUpgrade(req, socket, head, (ws) => {
+        const open = loginSockets.get(token!) ?? new Set();
+        loginSockets.set(token!, open.add(ws));
+        ws.once("close", () => open.delete(ws));
+        actor.run(
+          userId!,
+          () =>
+            void handler({
+              userId: userId!,
+              socket: ws,
+              request: { url: req.url },
+              ...(keyOwner ? { apiKeyId: token } : {}),
+            } as never),
+        );
+      });
+      return;
+    }
     const upgrade = route.upgrade as unknown as RawUpgrade;
-    actor.run(userId, () => upgrade(req, socket, head, userId));
+    if (isPublic) actor.exit(() => upgrade(req, socket, head, ""));
+    else actor.run(userId!, () => upgrade(req, socket, head, userId!));
   });
 
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -196,6 +266,13 @@ export async function startCoreHost(
     ctx,
     server,
     wsPaths: () => mock.wsRoutes.map((route) => route.path),
+    endLogin: (token) => {
+      delete options.users[token];
+      for (const ws of loginSockets.get(token) ?? []) {
+        ws.close(1008);
+        setTimeout(() => ws.terminate(), 2000).unref();
+      }
+    },
     validateHostSettings: (values) =>
       mock.validateSettings("host", values, { hostId: 1 }),
     runScheduled: () => mock.runScheduled(),

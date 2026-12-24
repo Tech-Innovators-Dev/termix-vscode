@@ -25,7 +25,22 @@
     "tooMany": "Too many open VS Code sessions",
     "tooManyDetail": "Close one of your VS Code tabs and try again.",
     "unsupportedDetail": "{{path}} is a file. Open a folder or a .code-workspace file instead.",
-    "installGuide": "How to install code-server"
+    "installGuide": "How to install code-server",
+    "ended": "This VS Code session has ended",
+    "endedDetail": "It was idle too long, Termix or the plugin restarted, or you no longer have access to the host. Files you saved are on the host.",
+    "relaunch": "Open again",
+    "limits": "Markdown previews and extension pages stay blank here, and VS Code cannot open new windows. Termix keeps this page in a sandbox.",
+    "limitsDismiss": "Got it"
+  },
+  "ask": {
+    "open": "VS Code wants to open {{url}}",
+    "openAccept": "Open link",
+    "save": "VS Code wants to save {{name}} to your computer",
+    "saveAccept": "Save file",
+    "paste": "VS Code wants to read your clipboard",
+    "pasteAccept": "Paste",
+    "window": "VS Code cannot open a new window here. Open the host again from Termix instead.",
+    "dismiss": "Dismiss"
   },
   "action": {
     "open": "Open in VS Code",

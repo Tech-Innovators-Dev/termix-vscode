@@ -2,17 +2,21 @@
 
 ## Development
 
+Use Node 24, the version in `.nvmrc`. Another version packs the same files but compresses them differently, so the
+package's sha256 changes.
+
 ```bash
 npm ci
 npm run build      # build into dist/
 npm test           # tests (Node, jsdom, and a browser when Chrome is present)
 npm run typecheck
-npm run validate   # check manifest.json and the files it names
+npm run validate   # check manifest.json and the files it names; needs dist/, so build first
 npm run format     # format with Prettier
+npm run pack       # write termix-vscode-<version>.tmxplug, the installable package
 ```
 
-`npm run build` writes readable, unminified bundles. Run `node scripts/generate-notice.mjs` after changing a
-dependency that ends up in `dist/`, and commit `NOTICE`.
+`npm run build` writes readable, unminified bundles. Run `npm run notice` after it when a
+dependency that ends up in `dist/` changed, and commit `NOTICE`.
 
 ## Layout
 

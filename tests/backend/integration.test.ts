@@ -9,14 +9,21 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
+import type { IncomingMessage } from "node:http";
+import net from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, test, vi } from "vitest";
 import WebSocket from "ws";
 import { activate } from "../../src/backend/index.js";
-import { createProxyRouter } from "../../src/backend/proxy-router.js";
+import {
+  createProxyRouter,
+  PUBLIC_ROUTES,
+} from "../../src/backend/proxy-router.js";
+import { SANDBOX_CSP } from "../../src/backend/proxy.js";
 import { VSCodeSessionManager } from "../../src/backend/session-manager.js";
-import { WS_ROUTE } from "../../src/backend/ws-shim.js";
+import { LEASE_ROUTE } from "../../src/backend/lease.js";
+import { WS_ROUTE } from "../../src/backend/page-shim.js";
 import { startCoreHost, type CoreHost } from "./support/core-host.js";
 import { FakeSshServer } from "./support/fake-ssh.js";
 
@@ -24,12 +31,13 @@ import { FakeSshServer } from "./support/fake-ssh.js";
 vi.setConfig({ testTimeout: 30_000 });
 
 const STUB = path.resolve(import.meta.dirname, "support/stub-code-server");
-const USERS = {
+const USERS: Record<string, string> = {
   "tok-alice": "alice",
   "tok-bob": "bob",
   "tok-nouse": "carol",
   "tok-dave": "dave",
 };
+const PERMISSIONS: Record<string, string[]> = { carol: [] };
 const PLUGIN = "/plugin-api/termix-vscode";
 
 let home: string;
@@ -66,6 +74,16 @@ async function start(
     body: JSON.stringify(body),
   });
   return { res, data: (await res.json()) as Record<string, string> };
+}
+
+/** The page's own path, as the tab's iframe gets it from the open route. */
+async function pagePath(host: CoreHost, user: string, sessionId: string) {
+  const res = await call(host, user, `${PLUGIN}/session/${sessionId}/open`);
+  expect(res.status).toBe(303);
+  return new URL(
+    res.headers.get("location")!,
+    `http://x${PLUGIN}/session/${sessionId}/open`,
+  ).pathname;
 }
 
 function openSocket(
@@ -110,7 +128,8 @@ beforeAll(async () => {
   core = await startCoreHost({
     ssh,
     users: USERS,
-    permissions: { carol: [] },
+    apiKeys: { "key-alice": "alice" },
+    permissions: PERMISSIONS,
     knownHosts: [1],
     hostSettings: {
       "1:vscodePath": STUB,
@@ -141,8 +160,8 @@ afterAll(async () => {
 });
 
 describe("registration against core's routing rules", () => {
-  test("the socket route is one exact path (core matches exactly)", () => {
-    expect(core.wsPaths()).toEqual([WS_ROUTE]);
+  test("the socket routes are exact paths (core matches exactly)", () => {
+    expect(core.wsPaths()).toEqual([WS_ROUTE, LEASE_ROUTE]);
   });
 
   test("activation schedules the heartbeat and the idle reaper", () => {
@@ -152,32 +171,47 @@ describe("registration against core's routing rules", () => {
 
 describe("a session end to end", () => {
   let sessionId: string;
-  let iframeUrl: string;
-  let page: string;
+  let ticket: string;
+  let root: string;
+  // A sandboxed page: no login of its own.
+  const get = (path: string, headers: Record<string, string> = {}) =>
+    call(core, null, path, { headers });
+  const DOCUMENT = { Accept: "text/html", "Sec-Fetch-Dest": "iframe" };
+  const query = (path: string, ticketValue = ticket) =>
+    `?ticket=${ticketValue}&path=${encodeURIComponent(path)}`;
 
-  test("start launches the stub over SSH and returns an iframe URL under /plugin-api", async () => {
+  test("start launches the stub over SSH and returns the route the tab frames", async () => {
     const { res, data } = await start(core);
     expect(res.status).toBe(200);
     sessionId = data.sessionId;
     expect(sessionId).toMatch(/^[0-9a-f]{16}$/);
-    iframeUrl = data.iframeUrl;
-    expect(iframeUrl).toBe(`${core.baseUrl}${PLUGIN}/session/${sessionId}/`);
+    expect(data.iframeUrl).toBe(
+      `${core.baseUrl}${PLUGIN}/session/${sessionId}/open`,
+    );
     expect(liveSessions()).toContain(sessionId);
   });
 
+  test("open sends the owner to the ticket, without the frame's token", async () => {
+    const res = await get(
+      `${PLUGIN}/session/${sessionId}/open?_frameToken=tok-alice`,
+    );
+    expect(res.status).toBe(303);
+    expect(res.headers.get("location")).toMatch(/^\.\.\/\.\.\/s\/[\w-]{43}\/$/);
+    expect(res.headers.get("referrer-policy")).toBe("no-referrer");
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    root = await pagePath(core, "tok-alice", sessionId);
+    ticket = root.split("/").at(-2)!;
+    expect(root).toBe(`${PLUGIN}/s/${ticket}/`);
+    expect(ticket).not.toContain(sessionId);
+  });
+
   test("the page comes back uncompressed with the shim ahead of code-server's scripts", async () => {
-    const res = await call(core, "tok-alice", new URL(iframeUrl).pathname, {
-      headers: {
-        Accept: "text/html",
-        "Accept-Encoding": "gzip",
-        "Sec-Fetch-Dest": "iframe",
-      },
-    });
+    const res = await get(root, { ...DOCUMENT, "Accept-Encoding": "gzip" });
     expect(res.status).toBe(200);
     expect(res.headers.get("content-encoding")).toBeNull();
-    page = await res.text();
-    expect(page.indexOf("_termix/ws-shim.js")).toBeGreaterThan(-1);
-    expect(page.indexOf("_termix/ws-shim.js")).toBeLessThan(
+    const page = await res.text();
+    expect(page.indexOf("_termix/page-shim.js")).toBeGreaterThan(-1);
+    expect(page.indexOf("_termix/page-shim.js")).toBeLessThan(
       page.indexOf("new WebSocket"),
     );
     expect(Number(res.headers.get("content-length"))).toBe(
@@ -185,136 +219,173 @@ describe("a session end to end", () => {
     );
   });
 
-  test("cookies set by code-server are scoped to the session path", async () => {
-    const res = await call(core, "tok-alice", new URL(iframeUrl).pathname, {
-      headers: { Accept: "text/html", "Sec-Fetch-Dest": "iframe" },
-    });
-    const cookie = res.headers.getSetCookie().join("\n");
-    expect(cookie).toContain(`Path=${PLUGIN}/session/${sessionId}/`);
-    expect(cookie).not.toMatch(/Path=\/;/i);
+  test("every answer is sandboxed away from Termix's origin and sets no cookie", async () => {
+    expect(SANDBOX_CSP).toMatch(/^sandbox /);
+    expect(SANDBOX_CSP).not.toContain("allow-same-origin");
+    for (const path of [
+      "",
+      "asset.js",
+      "redirect",
+      "echo",
+      "missing",
+      "_termix/page-shim.js",
+    ]) {
+      const res = await get(root + path, DOCUMENT);
+      const csp = res.headers.get("content-security-policy") ?? "";
+      expect(csp, path).toContain(SANDBOX_CSP);
+      expect(csp, path).not.toContain("frame-ancestors");
+      expect(res.headers.getSetCookie(), path).toEqual([]);
+    }
+    const unknown = await get(`${PLUGIN}/s/${"x".repeat(43)}/`, DOCUMENT);
+    expect(unknown.status).toBe(404);
+    expect(unknown.headers.get("content-security-policy")).toBe(SANDBOX_CSP);
+    const noSlash = await get(root.slice(0, -1));
+    expect(noSlash.headers.get("content-security-policy")).toBe(SANDBOX_CSP);
+  });
+
+  test("only headers a page needs come from the host, on every kind of answer", async () => {
+    const allowed = new Set([
+      // Added on the way: by Node, by core and by the plugin.
+      "connection",
+      "date",
+      "keep-alive",
+      "transfer-encoding",
+      "x-powered-by",
+      "x-content-type-options",
+      "referrer-policy",
+      "content-security-policy",
+      "cache-control",
+      "content-length",
+      "content-type",
+      "content-encoding",
+      "location",
+    ]);
+    for (const path of ["", "asset.js", "redirect", "echo", "missing"]) {
+      const res = await get(root + path, {
+        ...DOCUMENT,
+        "Accept-Encoding": "gzip",
+      });
+      const extra = [...res.headers.keys()].filter(
+        (name) => !allowed.has(name),
+      );
+      expect(extra, path).toEqual([]);
+    }
+  });
+
+  test("a socket's 101 is written by the plugin, so the host cannot set a cookie with it", async () => {
+    const ws = new WebSocket(
+      `ws://${core.host}/plugin-ws/termix-vscode${WS_ROUTE}${query("/x")}`,
+      { headers: { Origin: "null" } },
+    );
+    const response = await new Promise<IncomingMessage>((resolve, reject) =>
+      ws.once("upgrade", resolve).once("error", reject),
+    );
+    expect(Object.keys(response.headers).sort()).toEqual([
+      "connection",
+      "sec-websocket-accept",
+      "upgrade",
+    ]);
+    ws.close();
   });
 
   test("the shim script is served, and a missing trailing slash is redirected", async () => {
-    const shim = await call(
-      core,
-      "tok-alice",
-      `${PLUGIN}/session/${sessionId}/_termix/ws-shim.js`,
-    );
+    const shim = await get(`${root}_termix/page-shim.js`);
     expect(shim.status).toBe(200);
     expect(shim.headers.get("content-type")).toContain("javascript");
     expect(await shim.text()).toContain("/plugin-ws/");
 
-    const redirect = await call(
-      core,
-      "tok-alice",
-      `${PLUGIN}/session/${sessionId}?folder=%2Fx`,
-    );
+    const redirect = await get(root.slice(0, -1));
     expect(redirect.status).toBe(301);
-    expect(redirect.headers.get("location")).toBe(
-      `${PLUGIN}/session/${sessionId}/?folder=%2Fx`,
-    );
+    expect(redirect.headers.get("location")).toBe(`${ticket}/`);
   });
 
   test("non-document requests stream through untouched", async () => {
-    const res = await call(
-      core,
-      "tok-alice",
-      `${PLUGIN}/session/${sessionId}/asset.js`,
-    );
-    expect(await res.text()).toBe("// asset");
+    expect(await (await get(`${root}asset.js`)).text()).toBe("// asset");
   });
 
-  test("redirects stay inside the session prefix", async () => {
-    const absolute = await call(
-      core,
-      "tok-alice",
-      `${PLUGIN}/session/${sessionId}/redirect`,
-      {
-        headers: { Accept: "text/html", "Sec-Fetch-Dest": "iframe" },
-      },
-    );
-    // Not a document path ("/"), so http-proxy's own rewrite does not apply:
-    // assert the code-server value reaches the browser unchanged and relative
-    // redirects (what code-server uses) keep working.
-    expect(absolute.status).toBe(302);
-    const relative = await call(
-      core,
-      "tok-alice",
-      `${PLUGIN}/session/${sessionId}/rel`,
-    );
+  test("redirects stay under the ticket", async () => {
+    const absolute = await get(`${root}redirect`);
+    expect(absolute.headers.get("location")).toBe("./landing");
+    const relative = await get(`${root}rel`);
     expect(relative.headers.get("location")).toBe("./landed?x=1");
   });
 
-  test("Termix credentials are not forwarded; Host is preserved", async () => {
-    const res = await call(
-      core,
-      "tok-alice",
-      `${PLUGIN}/session/${sessionId}/echo`,
-      {
-        headers: { Authorization: "Bearer secret-token" },
-      },
-    );
+  test("code-server sees its own address and nothing of Termix's", async () => {
+    const res = await get(`${root}echo`, {
+      Authorization: "Bearer secret-token",
+      Cookie: "jwt=tok-alice; other=1",
+      Origin: "null",
+      Referer: "http://termix/",
+      "X-Forwarded-Host": "termix.example",
+      "X-Forwarded-Port": "8443",
+      "Cf-Access-Jwt-Assertion": "identity",
+      "X-Auth-Request-Access-Token": "identity",
+      "Remote-User": "alice",
+      "User-Agent": "a browser",
+    });
     const seen = (await res.json()) as { headers: Record<string, string> };
-    expect(seen.headers.cookie).toBeUndefined();
-    expect(seen.headers.authorization).toBeUndefined();
-    expect(seen.headers.host).toBe(core.host);
-    expect(seen.headers["x-forwarded-for"]).toBeDefined();
+    expect(seen.headers.host).toMatch(/^127\.0\.0\.1:\d+$/);
+    expect(seen.headers.host).not.toBe(core.host);
+    expect(seen.headers["user-agent"]).toBe("a browser");
+    expect(
+      Object.keys(seen.headers).filter(
+        (name) => !/^accept|^user-agent$/.test(name),
+      ),
+    ).toEqual(["host", "cookie", "connection"]);
+    expect(seen.headers.cookie).toMatch(/^stub-session=[0-9a-f]{64}$/);
+  });
+
+  test("other users of the host get nothing from code-server's port", async () => {
+    const args = (await (await get(`${root}args`)).json()) as string[];
+    const address = args[args.indexOf("--bind-addr") + 1];
+    const direct = await fetch(`http://${address}/args`, {
+      redirect: "manual",
+    });
+    expect(direct.status).toBe(302);
+    expect(direct.headers.get("location")).toBe("./login");
+    const ws = new WebSocket(`ws://${address}/x`);
+    await expect(
+      new Promise((resolve, reject) =>
+        ws.once("open", resolve).once("error", reject),
+      ),
+    ).rejects.toThrow(/401/);
   });
 
   test("a large upload reaches code-server unparsed", async () => {
     const body = Buffer.alloc(3 * 1024 * 1024, 1);
-    const res = await call(
-      core,
-      "tok-alice",
-      `${PLUGIN}/session/${sessionId}/upload`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/octet-stream" },
-        body,
-      },
-    );
+    const res = await call(core, null, `${root}upload`, {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream" },
+      body,
+    });
     expect(await res.text()).toBe(String(body.length));
   });
 
-  test("a socket opened through the shim route reaches code-server's path and echoes", async () => {
-    const p = encodeURIComponent("/stable-abc/socket?token=1&q=%2F");
+  test("a sandboxed page's socket reaches code-server's path and echoes", async () => {
     const { ws, messages, opened } = openSocket(
       core,
-      `?s=${sessionId}&p=${p}`,
-      {
-        Cookie: "jwt=tok-alice",
-        Origin: core.baseUrl,
-      },
+      query("/stable-abc/socket?token=1&q=%2F"),
+      { Origin: "null" },
     );
     await opened;
     ws.send("ping");
     expect(await waitFor(() => messages.includes("echo:ping"))).toBe(true);
     expect(messages[0]).toBe("path:/stable-abc/socket?token=1&q=%2F");
     const seen = JSON.parse(messages[1].slice("seen:".length));
-    expect(seen).toEqual({ cookie: null, protocol: null });
+    expect(seen).toEqual({
+      cookie: expect.stringMatching(/^stub-session=/),
+      protocol: null,
+    });
     ws.close();
   });
 
-  test("a socket carrying the JWT as a subprotocol does not forward it", async () => {
-    const ws = new WebSocket(
-      `ws://${core.host}/plugin-ws/termix-vscode${WS_ROUTE}?s=${sessionId}&p=%2Fs`,
-      ["termix.jwt.tok-alice", "vscode"],
-      { headers: { Origin: core.baseUrl } },
-    );
-    const messages: string[] = [];
-    ws.on("message", (data) => messages.push(String(data)));
-    await new Promise((resolve, reject) =>
-      ws.once("open", resolve).once("error", reject),
-    );
-    expect(await waitFor(() => messages.length >= 2)).toBe(true);
-    expect(JSON.parse(messages[1].slice(5)).protocol).toBe("vscode");
-    ws.close();
-  });
-
-  test("other users cannot reach the session over HTTP or sockets", async () => {
-    expect(
-      (await call(core, "tok-bob", `${PLUGIN}/session/${sessionId}/`)).status,
-    ).toBe(404);
+  test("another user or no login gets no ticket and cannot stop the session", async () => {
+    const open = `${PLUGIN}/session/${sessionId}/open`;
+    const bob = await call(core, "tok-bob", open);
+    expect(bob.status).toBe(404);
+    expect(bob.headers.get("location")).toBeNull();
+    expect((await call(core, "tok-nouse", open)).status).toBe(403);
+    expect((await call(core, null, open)).status).toBe(401);
     expect(
       (
         await call(core, "tok-bob", `${PLUGIN}/session/${sessionId}/stop`, {
@@ -322,56 +393,44 @@ describe("a session end to end", () => {
         })
       ).status,
     ).toBe(404);
-    expect(
-      (await call(core, null, `${PLUGIN}/session/${sessionId}/`)).status,
-    ).toBe(401);
-
-    const bob = openSocket(core, `?s=${sessionId}&p=%2Fx`, {
-      Cookie: "jwt=tok-bob",
-      Origin: core.baseUrl,
-    });
-    await expect(bob.opened).rejects.toThrow();
-    const anon = openSocket(core, `?s=${sessionId}&p=%2Fx`, {
-      Origin: core.baseUrl,
-    });
-    await expect(anon.opened).rejects.toThrow(/401/);
-    // A cookie sent by a page on another site does not authenticate.
-    const cross = openSocket(core, `?s=${sessionId}&p=%2Fx`, {
-      Cookie: "jwt=tok-alice",
-      Origin: "http://evil.example",
-    });
-    await expect(cross.opened).rejects.toThrow(/401/);
   });
 
-  test("socket requests with a bad path or session are dropped", async () => {
-    for (const query of [
-      `?s=${sessionId}&p=x`,
-      `?s=${sessionId}&p=%2F%2Fevil`,
-      `?s=${sessionId}&p=%2Fa%0d%0ab`,
-      `?s=${sessionId}`,
-      `?s=0000000000000000&p=%2Fx`,
-      `?s=..%2F..&p=%2Fx`,
+  test("a login does not stand in for the ticket, nor does the session id", async () => {
+    for (const guess of [sessionId, "x".repeat(43), "..%2F.."]) {
+      const page = await call(core, "tok-alice", `${PLUGIN}/s/${guess}/`);
+      expect(page.status, guess).toBe(404);
+    }
+    const socket = openSocket(core, query("/x", sessionId), {
+      Cookie: "jwt=tok-alice",
+      Origin: core.baseUrl,
+    });
+    await expect(socket.opened).rejects.toThrow();
+  });
+
+  test("socket requests with a bad path or ticket are refused", async () => {
+    await expect(openSocket(core, "", {}).opened).rejects.toThrow("HTTP 404");
+    for (const bad of [
+      `?ticket=${ticket}&path=x`,
+      `?ticket=${ticket}&path=%2F%2Fevil`,
+      `?ticket=${ticket}&path=%2Fa%0d%0ab`,
+      `?ticket=${ticket}`,
+      `?ticket=${"0".repeat(43)}&path=%2Fx`,
       "",
     ]) {
-      const attempt = openSocket(core, query, {
-        Cookie: "jwt=tok-alice",
-        Origin: core.baseUrl,
-      });
+      const attempt = openSocket(core, bad, { Origin: "null" });
       attempt.ws.on("error", () => undefined);
       await Promise.race([
         attempt.closed,
-        attempt.opened.then(() => assert.fail(`opened for ${query}`)),
+        attempt.opened.then(() => assert.fail(`opened for ${bad}`)),
       ]).catch((error) => {
         if (error?.code === "ERR_ASSERTION") throw error;
       });
     }
   });
 
-  test("stop ends the remote server, the socket and the SSH connection", async () => {
-    const p = encodeURIComponent("/stable-abc/socket");
-    const live = openSocket(core, `?s=${sessionId}&p=${p}`, {
-      Cookie: "jwt=tok-alice",
-      Origin: core.baseUrl,
+  test("stop ends the remote server, the socket, the ticket and the SSH connection", async () => {
+    const live = openSocket(core, query("/stable-abc/socket"), {
+      Origin: "null",
     });
     await live.opened;
     const clientsBefore = ssh.clients.size;
@@ -389,9 +448,147 @@ describe("a session end to end", () => {
     expect(await waitFor(() => ssh.clients.size === clientsBefore - 1)).toBe(
       true,
     );
-    expect(
-      (await call(core, "tok-alice", `${PLUGIN}/session/${sessionId}/`)).status,
-    ).toBe(404);
+    expect((await get(root)).status).toBe(404);
+  });
+});
+
+describe("the tab's control socket", () => {
+  function lease(token: string, sessionId: string) {
+    const ws = new WebSocket(
+      `ws://${core.host}/plugin-ws/termix-vscode${LEASE_ROUTE}?session=${sessionId}`,
+      { headers: { Cookie: `jwt=${token}`, Origin: core.baseUrl } },
+    );
+    ws.on("error", () => undefined);
+    ws.on("message", () => ws.send("pong"));
+    const closed = new Promise<number>((resolve) => ws.once("close", resolve));
+    return { ws, closed };
+  }
+
+  test("a logout ends the page, its sockets and the remote server at once", async () => {
+    USERS["tok-erin"] = "erin";
+    const { data } = await start(core, "tok-erin");
+    const root = await pagePath(core, "tok-erin", data.sessionId);
+    const held = lease("tok-erin", data.sessionId);
+    await new Promise((resolve) => held.ws.once("message", resolve));
+    const page = openSocket(
+      core,
+      `?ticket=${root.split("/").at(-2)}&path=%2Fx`,
+      { Origin: "null" },
+    );
+    await page.opened;
+
+    const before = Date.now();
+    core.endLogin("tok-erin");
+    expect(await held.closed).toBe(1008);
+    await page.closed;
+    expect((await call(core, null, `${root}echo`)).status).toBe(404);
+    expect(Date.now() - before).toBeLessThan(2000);
+    expect(await waitFor(() => !liveSessions().includes(data.sessionId))).toBe(
+      true,
+    );
+  });
+
+  test("a browser that never answers the logout is cut off all the same", async () => {
+    USERS["tok-frank"] = "frank";
+    const { data } = await start(core, "tok-frank");
+    const root = await pagePath(core, "tok-frank", data.sessionId);
+    const held = lease("tok-frank", data.sessionId);
+    await new Promise((resolve) => held.ws.once("message", resolve));
+    const page = openSocket(
+      core,
+      `?ticket=${root.split("/").at(-2)}&path=%2Fx`,
+      { Origin: "null" },
+    );
+    await page.opened;
+    const endless = await call(core, null, `${root}endless`);
+    const reading = endless.arrayBuffer().then(
+      () => "ended",
+      () => "ended",
+    );
+
+    (held.ws as unknown as { _socket: { pause: () => void } })._socket.pause();
+    const before = Date.now();
+    core.endLogin("tok-frank");
+    await page.closed;
+    expect(await reading).toBe("ended");
+    expect((await call(core, null, `${root}echo`)).status).toBe(404);
+    expect(Date.now() - before).toBeLessThan(14_000);
+    held.ws.terminate();
+    USERS["tok-frank"] = "frank";
+    await call(core, "tok-frank", `${PLUGIN}/session/${data.sessionId}/stop`, {
+      method: "POST",
+    });
+  });
+
+  test("a user who lost the use permission gets no new socket, even with a good ticket", async () => {
+    USERS["tok-grace"] = "grace";
+    const { data } = await start(core, "tok-grace");
+    const root = await pagePath(core, "tok-grace", data.sessionId);
+    const query = `?ticket=${root.split("/").at(-2)}&path=%2Fx`;
+    PERMISSIONS.grace = [];
+    const denied = openSocket(core, query, { Origin: "null" });
+    await expect(denied.opened).rejects.toThrow();
+    delete PERMISSIONS.grace;
+    const allowed = openSocket(core, query, { Origin: "null" });
+    await allowed.opened;
+    await call(core, "tok-grace", `${PLUGIN}/session/${data.sessionId}/stop`, {
+      method: "POST",
+    });
+  });
+
+  test("another user cannot hold the session, and learns nothing more than that", async () => {
+    const { data } = await start(core);
+    expect(await lease("tok-bob", data.sessionId).closed).toBe(4404);
+    expect(await lease("tok-alice", "0123456789abcdef").closed).toBe(4404);
+    await call(core, "tok-alice", `${PLUGIN}/session/${data.sessionId}/stop`, {
+      method: "POST",
+    });
+  });
+
+  test("an API key can neither start, open nor hold a session, also not its own user's", async () => {
+    const headers = { Authorization: "Bearer key-alice" };
+    const list = await call(core, null, `${PLUGIN}/workspaces/1`, { headers });
+    expect(list.status).toBe(200);
+    const connections = ssh.clients.size;
+    const refused = await call(core, null, `${PLUGIN}/session/start`, {
+      method: "POST",
+      headers: { ...headers, "Content-Type": "application/json" },
+      body: JSON.stringify({ hostId: 1 }),
+    });
+    expect(refused.status).toBe(403);
+    expect(ssh.clients.size).toBe(connections);
+
+    const { data } = await start(core);
+    const opened = await call(
+      core,
+      null,
+      `${PLUGIN}/session/${data.sessionId}/open`,
+      { headers },
+    );
+    expect(opened.status).toBe(403);
+    expect(opened.headers.get("location")).toBeNull();
+    const ws = new WebSocket(
+      `ws://${core.host}/plugin-ws/termix-vscode${LEASE_ROUTE}?session=${data.sessionId}`,
+      { headers },
+    );
+    expect(await new Promise((resolve) => ws.once("close", resolve))).toBe(
+      4403,
+    );
+    // The person's own session goes on.
+    await pagePath(core, "tok-alice", data.sessionId);
+    await call(core, "tok-alice", `${PLUGIN}/session/${data.sessionId}/stop`, {
+      method: "POST",
+    });
+  });
+
+  test("stopping the session tells the tab", async () => {
+    const { data } = await start(core);
+    const held = lease("tok-alice", data.sessionId);
+    await new Promise((resolve) => held.ws.once("message", resolve));
+    await call(core, "tok-alice", `${PLUGIN}/session/${data.sessionId}/stop`, {
+      method: "POST",
+    });
+    expect(await held.closed).toBe(4404);
   });
 });
 
@@ -422,12 +619,13 @@ describe("start validation and authorization", () => {
   test("requires a login and the use permission", async () => {
     expect((await start(core, "")).res.status).toBe(401);
     expect((await start(core, "tok-nouse")).res.status).toBe(403);
-    const socket = openSocket(core, "?s=0123456789abcdef&p=%2Fx", {
-      Cookie: "jwt=tok-nouse",
-      Origin: core.baseUrl,
-    });
-    socket.ws.on("error", () => undefined);
-    await socket.closed;
+  });
+
+  test("a host the user cannot reach is not there for them", async () => {
+    const connections = ssh.clients.size;
+    const { res } = await start(core, "tok-alice", { hostId: 2 });
+    expect(res.status).toBe(404);
+    expect(ssh.clients.size).toBe(connections);
   });
 
   test("a failed launch leaves nothing behind", async () => {
@@ -482,6 +680,42 @@ describe("start validation and authorization", () => {
 });
 
 describe("limits and lifecycle", () => {
+  test("a port another program took before code-server did is given up for a new one", async () => {
+    const taken = net.createServer();
+    await new Promise<void>((resolve) =>
+      taken.listen(0, "127.0.0.1", () => resolve()),
+    );
+    const { port } = taken.address() as net.AddressInfo;
+    const bin = mkdtempSync(path.join(tmpdir(), "vsc-port-"));
+    // The launch script asks python3 for a port first; this one's first answer is taken.
+    writeFileSync(
+      path.join(bin, "python3"),
+      `#!/bin/sh
+if [ -e "${bin}/asked" ]; then exec node -e 'const s = require("net").createServer().listen(0, "127.0.0.1", () => { console.log(s.address().port); s.close(); })'; fi
+: > "${bin}/asked"
+echo ${port}
+`,
+      { mode: 0o755 },
+    );
+    const before = liveSessions();
+    ssh.path = `${bin}:${process.env.PATH}`;
+    try {
+      const { res, data } = await start(core);
+      expect(res.status).toBe(200);
+      expect(existsSync(path.join(bin, "asked"))).toBe(true);
+      expect(liveSessions()).toEqual([...before, data.sessionId].sort());
+      await call(
+        core,
+        "tok-alice",
+        `${PLUGIN}/session/${data.sessionId}/stop`,
+        { method: "POST" },
+      );
+    } finally {
+      ssh.path = process.env.PATH;
+      taken.close();
+    }
+  });
+
   test("a user is capped, and the cap frees up when a session stops", async () => {
     const manager = new VSCodeSessionManager({ maxSessionsPerUser: 2 });
     const capped = await startCoreHost({
@@ -491,7 +725,7 @@ describe("limits and lifecycle", () => {
       activate: (ctx) =>
         void createProxyRouter(
           ctx,
-          ctx.http.router({ rawBody: true }),
+          ctx.http.router({ rawBody: true, public: PUBLIC_ROUTES }),
           manager,
         ),
     });
@@ -522,27 +756,13 @@ describe("limits and lifecycle", () => {
 
   test("a dropped SSH connection ends the session locally", async () => {
     const { data } = await start(core);
-    expect(
-      (
-        await call(
-          core,
-          "tok-alice",
-          `${PLUGIN}/session/${data.sessionId}/echo`,
-        )
-      ).status,
-    ).toBe(200);
+    const echo = `${await pagePath(core, "tok-alice", data.sessionId)}echo`;
+    expect((await call(core, null, echo)).status).toBe(200);
 
     ssh.dropAll();
     let gone = false;
     for (let i = 0; i < 100 && !gone; i++) {
-      gone =
-        (
-          await call(
-            core,
-            "tok-alice",
-            `${PLUGIN}/session/${data.sessionId}/echo`,
-          )
-        ).status === 404;
+      gone = (await call(core, null, echo)).status === 404;
       if (!gone) await new Promise((r) => setTimeout(r, 50));
     }
     expect(gone).toBe(true);
@@ -564,15 +784,8 @@ describe("limits and lifecycle", () => {
     utimesSync(heartbeat, old, old);
     await core.runScheduled();
     expect(Date.now() - statSync(heartbeat).mtimeMs).toBeLessThan(60_000);
-    expect(
-      (
-        await call(
-          core,
-          "tok-alice",
-          `${PLUGIN}/session/${data.sessionId}/echo`,
-        )
-      ).status,
-    ).toBe(200);
+    const root = await pagePath(core, "tok-alice", data.sessionId);
+    expect((await call(core, null, `${root}echo`)).status).toBe(200);
     await call(core, "tok-alice", `${PLUGIN}/session/${data.sessionId}/stop`, {
       method: "POST",
     });
@@ -587,7 +800,7 @@ describe("limits and lifecycle", () => {
       activate: (ctx) =>
         void createProxyRouter(
           ctx,
-          ctx.http.router({ rawBody: true }),
+          ctx.http.router({ rawBody: true, public: PUBLIC_ROUTES }),
           manager,
         ),
     });
@@ -616,9 +829,9 @@ describe("choosing what to open", () => {
       },
     };
   };
-  const argsOf = async (sessionId: string) =>
+  const argsOf = async (sessionId: string, user = "tok-alice") =>
     (await (
-      await call(core, "tok-alice", `${PLUGIN}/session/${sessionId}/args`)
+      await call(core, null, `${await pagePath(core, user, sessionId)}args`)
     ).json()) as string[];
   const stop = (sessionId: string) =>
     call(core, "tok-alice", `${PLUGIN}/session/${sessionId}/stop`, {
@@ -701,15 +914,7 @@ describe("choosing what to open", () => {
 
   test("with no path it opens the host default and remembers that", async () => {
     const { data } = await start(core, "tok-bob", { hostId: 1 });
-    expect(
-      (
-        await call(
-          core,
-          "tok-bob",
-          `${PLUGIN}/session/${data.sessionId}/args`,
-        ).then((r) => r.json())
-      ).at(-1),
-    ).toBe(home);
+    expect((await argsOf(data.sessionId, "tok-bob")).at(-1)).toBe(home);
     await call(core, "tok-bob", `${PLUGIN}/session/${data.sessionId}/stop`, {
       method: "POST",
     });

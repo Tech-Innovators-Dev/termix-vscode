@@ -1,7 +1,7 @@
 {
   "id": "termix-vscode",
   "name": "Remote VS Code",
-  "version": "1.1.1",
+  "version": "2.0.0",
   "description": "Seamlessly open a web-based VS Code workspace on any saved SSH host.",
   "author": {
     "name": "Tech-Innovators-Dev",
@@ -18,15 +18,22 @@
     "Per-host code-server path and default workspace"
   ],
   "engine": {
-    "termix": ">=26.10.2",
-    "api": "^1.3"
+    "termix": ">=26.12.2",
+    "api": "^2.0.0"
   },
   "capabilities": [
     "ssh:connect",
     "credentials:use",
     "network:serve",
-    "ui:surface"
+    "ui:surface",
+    "hosts:read"
   ],
+  "sandbox": {
+    "schedules": [
+      { "id": "heartbeat", "every": 60000 },
+      { "id": "reap", "every": 60000 }
+    ]
+  },
   "env": [],
   "contributes": {
     "tabs": [
